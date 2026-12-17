@@ -3,7 +3,6 @@
 
 #include "core/TerrainBuild.hpp"
 #include "core/memory/Hooks.hpp"
-#include <pl/Logger.hpp>
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
@@ -16,6 +15,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <mutex>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -50,6 +52,19 @@ struct FaceHook {
     FaceFn original = nullptr;
 };
 FaceHook g_faceHooks[6] = {};
+
+// Diagnostics go to /sdcard/games/NoCubesLite/debug.txt so they can be read without any log viewer.
+void dbg(const std::string& line) {
+    static std::mutex mutex;
+    static int written = 0;
+    std::scoped_lock lock(mutex);
+    if (written++ > 400) return;
+    if (FILE* f = std::fopen("/sdcard/games/NoCubesLite/debug.txt", written == 1 ? "w" : "a")) {
+        std::fputs(line.c_str(), f);
+        std::fputc('\n', f);
+        std::fclose(f);
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // What kind of block is this?
@@ -198,8 +213,7 @@ void renderFace(FaceFn original, void* tessellator, void* meshTessellator, const
     static std::atomic<std::uint64_t> faces{0};
     const auto count = faces.fetch_add(1, std::memory_order_relaxed) + 1;
     if (count == 1 || count % 50000 == 0) {
-        pl::log::Logger::getOrCreate("NoCubesLite").info(
-            "faces smoothed: {} (own tessellator: {})", count, build->builder->tessellator() == meshTessellator);
+        dbg("faces smoothed: " + std::to_string(count) + " ownTess=" + std::to_string(build->builder->tessellator() == meshTessellator));
     }
 }
 
@@ -236,8 +250,7 @@ bool pipelineDetour(const void* block, bool onlyNew) {
     thread_local std::unordered_set<const void*> seen;
     if (seen.insert(block).second) {
         const auto name = static_cast<const bedrocktools::sdk::Block*>(block)->fullNameView();
-        pl::log::Logger::getOrCreate("NoCubesLite").info("smooth block {} shape={} onlyNew={}", std::string(name),
-                                                        shape, onlyNew);
+        dbg("smooth block " + std::string(name) + " shape=" + std::to_string(shape) + " onlyNew=" + std::to_string(onlyNew));
     }
     return shape != 0;  // shape 0 is a plain cube: use the old path
 }
@@ -297,13 +310,14 @@ void NoCubesModule::installHooks() {
 
     m_hooked = g_pipelineHook != nullptr;
     for (const auto& hook : g_faceHooks) m_hooked = m_hooked && hook.handle;
-    pl::log::Logger::getOrCreate("NoCubesLite").info(
-        "hooks: pipeline={} faces={}{}{}{}{}{} hooked={}", g_pipelineHook != nullptr, g_faceHooks[0].handle != nullptr,
-        g_faceHooks[1].handle != nullptr, g_faceHooks[2].handle != nullptr, g_faceHooks[3].handle != nullptr,
-        g_faceHooks[4].handle != nullptr, g_faceHooks[5].handle != nullptr, m_hooked);
+    dbg("hooks: pipeline=" + std::to_string(g_pipelineHook != nullptr) + " faces=" + std::to_string(g_faceHooks[0].handle != nullptr)
+        + std::to_string(g_faceHooks[1].handle != nullptr) + std::to_string(g_faceHooks[2].handle != nullptr)
+        + std::to_string(g_faceHooks[3].handle != nullptr) + std::to_string(g_faceHooks[4].handle != nullptr)
+        + std::to_string(g_faceHooks[5].handle != nullptr) + " hooked=" + std::to_string(m_hooked));
 }
 
 void NoCubesModule::onInit() {
+    dbg("onInit");
     // On by default; config.json (loaded after this) overrides it if the player turned it off.
     setMasterEnabled(true);
     applySettings();
@@ -312,9 +326,11 @@ void NoCubesModule::onInit() {
 }
 
 void NoCubesModule::onEnable() {
+    dbg("onEnable called");
     applySettings();
     if (!m_hooked) installHooks();
     g_enabled.store(m_hooked, std::memory_order_release);
+    dbg("enabled=" + std::to_string(m_hooked) + " getBlock=" + std::to_string(g_getBlock != nullptr) + " solid=" + std::to_string(g_isSolidBlocking != nullptr));
     if (m_hooked) g_rebuildPending.store(true, std::memory_order_release);
 }
 
