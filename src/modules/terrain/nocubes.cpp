@@ -28,7 +28,7 @@ using bedrocktools::sdk::field;
 using Vec3Raw = bedrocktools::sdk::Vec3;
 using BlockPosRaw = bedrocktools::sdk::BlockPos;
 
-enum Group : std::uint8_t { kOther = 0, kStone, kSoil, kSand, kNether, kWood, kAir };
+enum Group : std::uint8_t { kOther = 0, kStone, kSoil, kSand, kNether, kWood, kAir, kPartial };
 
 using FaceFn = void (*)(void*, void*, const void*, const Vec3Raw*, const void*);
 using BlockSourceGetBlockFn = const void* (*)(void*, const BlockPosRaw*, std::int32_t);
@@ -104,6 +104,23 @@ Group classifyName(std::string_view name) {
     if (contains(soil, name)) return kSoil;
     if (contains(sand, name) || name.ends_with("_terracotta")) return kSand;
     if (contains(nether, name)) return kNether;
+
+    // Blocks that are not full cubes (or not solid) but still touch the terrain. They must hold the
+    // corners they share with smooth blocks in place, otherwise gaps open up next to them.
+    static const std::unordered_set<std::string_view> partial = {
+        "glass", "leaves", "leaves2", "bed", "chest", "trapped_chest", "ender_chest", "ladder", "scaffolding",
+        "glass_pane", "iron_bars", "chain", "lantern", "soul_lantern", "campfire", "soul_campfire", "hopper",
+        "cauldron", "composter", "lectern", "bell", "grindstone", "stonecutter_block", "anvil", "enchanting_table",
+        "brewing_stand", "flower_pot", "lightning_rod", "end_rod", "torch", "cake", "conduit", "sea_pickle",
+    };
+    if (contains(partial, name) || name.ends_with("_stairs") || name.ends_with("_slab") || name.ends_with("_door")
+        || name.ends_with("_trapdoor") || name.ends_with("_fence") || name.ends_with("_fence_gate")
+        || name.ends_with("_wall") || name.ends_with("_glass") || name.ends_with("_glass_pane")
+        || name.ends_with("_leaves") || name.ends_with("_bed") || name.ends_with("_pane")
+        || name.ends_with("_shulker_box") || name.ends_with("_sign") || name.ends_with("_button")
+        || name.ends_with("_pressure_plate") || name.ends_with("_head") || name.ends_with("_candle")
+        || name.ends_with("_banner") || name.ends_with("_wall_sign") || name.ends_with("_hanging_sign"))
+        return kPartial;
     return kOther;
 }
 
@@ -128,6 +145,7 @@ nocubes::Cell cellAt(void* region, int x, int y, int z) {
     const Group group = classify(block);
     if (smoothable(group)) return nocubes::Cell::Smooth;
     if (group == kAir) return nocubes::Cell::Air;
+    if (group == kPartial) return nocubes::Cell::Hard;
     // Anything else that is a full solid cube stays a cube; everything see-through counts as air.
     return g_isSolidBlocking(region, &pos) ? nocubes::Cell::Hard : nocubes::Cell::Air;
 }
