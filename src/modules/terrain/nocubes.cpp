@@ -25,7 +25,7 @@ using bedrocktools::sdk::field;
 using Vec3Raw = bedrocktools::sdk::Vec3;
 using BlockPosRaw = bedrocktools::sdk::BlockPos;
 
-enum Group : std::uint8_t { kOther = 0, kStone, kSoil, kSand, kNether, kAir };
+enum Group : std::uint8_t { kOther = 0, kStone, kSoil, kSand, kNether, kWood, kAir };
 
 using FaceFn = void (*)(void*, void*, const void*, const Vec3Raw*, const void*);
 using BlockSourceGetBlockFn = const void* (*)(void*, const BlockPosRaw*, std::int32_t);
@@ -35,7 +35,7 @@ using BlockGraphicsFn = const void* (*)(const void*);
 
 std::atomic_bool g_enabled{false};
 std::atomic_bool g_rebuildPending{false};
-std::atomic_bool g_group[5] = {{false}, {true}, {true}, {true}, {true}};  // indexed by Group
+std::atomic_bool g_group[6] = {{false}, {true}, {true}, {true}, {true}, {true}};  // indexed by Group
 std::atomic<float> g_strength{1.0f};
 
 BlockSourceGetBlockFn g_getBlock = nullptr;
@@ -77,7 +77,13 @@ Group classifyName(std::string_view name) {
         "basalt", "blackstone",
     };
 
+    static const std::unordered_set<std::string_view> wood = {
+        "planks", "log", "log2", "wood", "bamboo_block", "stripped_bamboo_block", "bamboo_mosaic",
+    };
+
     if (name == "air") return kAir;
+    if (contains(wood, name) || name.ends_with("_planks") || name.ends_with("_log") || name.ends_with("_wood")
+        || name.ends_with("_stem") || name.ends_with("_hyphae")) return kWood;
     if (contains(stone, name) || name.ends_with("_ore")) return kStone;
     if (contains(soil, name)) return kSoil;
     if (contains(sand, name) || name.ends_with("_terracotta")) return kSand;
@@ -96,7 +102,7 @@ Group classify(const void* block) {
 }
 
 bool smoothable(Group group) {
-    return group >= kStone && group <= kNether && g_group[group].load(std::memory_order_relaxed);
+    return group >= kStone && group <= kWood && g_group[group].load(std::memory_order_relaxed);
 }
 
 nocubes::Cell cellAt(void* region, int x, int y, int z) {
@@ -177,7 +183,7 @@ void renderFace(FaceFn original, void* tessellator, void* meshTessellator, const
     const auto* build = bedrocktools::core::terrain::current();
     if (!g_enabled.load(std::memory_order_relaxed) || !tessellator || !meshTessellator || !block || !position
         || !g_getBlock || !g_isSolidBlocking || !build || !build->builder || !build->geometry
-        || build->builder->tessellator() != meshTessellator || !smoothable(classify(block))) {
+        || !smoothable(classify(block))) {
         original(tessellator, meshTessellator, block, position, texture);
         return;
     }
@@ -214,10 +220,9 @@ bool pipelineDetour(const void* block, bool onlyNew) {
     if (!native || !block || !g_enabled.load(std::memory_order_relaxed) || !bedrocktools::core::terrain::current())
         return native;
     if (!smoothable(classify(block))) return native;
-    const void* graphics = g_blockGraphics ? g_blockGraphics(block) : nullptr;
-    if (!graphics) return native;
-    const auto shape = field<std::uint32_t>(graphics, bedrocktools::sdk::offsets::BlockGraphics::mBlockShape);
-    return shape != 0;  // shape 0 is a plain cube: use the old path
+    // Every block we smooth is a full cube by name, so always use the old per-face path
+    // (grass and logs do not have shape 0, which left them unmoved before).
+    return false;
 }
 
 template <typename Fn>
@@ -246,6 +251,7 @@ void NoCubesModule::applySettings() {
     g_group[kSoil].store(m_smoothSoil, std::memory_order_relaxed);
     g_group[kSand].store(m_smoothSand, std::memory_order_relaxed);
     g_group[kNether].store(m_smoothNether, std::memory_order_relaxed);
+    g_group[kWood].store(m_smoothWood, std::memory_order_relaxed);
     m_strength = std::clamp(m_strength, 0.05f, 1.0f);
     g_strength.store(m_strength, std::memory_order_relaxed);
 }
@@ -302,6 +308,7 @@ void NoCubesModule::loadConfig(const nlohmann::json& j) {
     if (j.contains("m_smoothSoil")) m_smoothSoil = j["m_smoothSoil"].get<bool>();
     if (j.contains("m_smoothSand")) m_smoothSand = j["m_smoothSand"].get<bool>();
     if (j.contains("m_smoothNether")) m_smoothNether = j["m_smoothNether"].get<bool>();
+    if (j.contains("m_smoothWood")) m_smoothWood = j["m_smoothWood"].get<bool>();
     if (j.contains("m_strength")) m_strength = j["m_strength"].get<float>();
     applySettings();
     // Changed settings only show up once the chunks are built again.
@@ -314,5 +321,6 @@ void NoCubesModule::saveConfig(nlohmann::json& j) {
     j["m_smoothSoil"] = m_smoothSoil;
     j["m_smoothSand"] = m_smoothSand;
     j["m_smoothNether"] = m_smoothNether;
+    j["m_smoothWood"] = m_smoothWood;
     j["m_strength"] = m_strength;
 }

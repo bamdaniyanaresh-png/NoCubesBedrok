@@ -31,5 +31,6 @@ private:
     bool m_smoothSoil = true;    // grass, dirt, podzol, mycelium, mud, clay, gravel, snow
     bool m_smoothSand = true;    // sand, sandstone, terracotta
     bool m_smoothNether = true;  // netherrack, soul sand, end stone, basalt, blackstone
+    bool m_smoothWood = true;    // planks, logs, wood, stems, bamboo blocks
     float m_strength = 1.0f;     // 1 = full smoothing, lower values keep some of the cube shape
 };
