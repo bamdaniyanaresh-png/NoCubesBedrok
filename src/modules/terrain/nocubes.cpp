@@ -3,6 +3,7 @@
 
 #include "core/TerrainBuild.hpp"
 #include "core/memory/Hooks.hpp"
+#include <pl/Logger.hpp>
 #include <bedrocktools/events/EventBus.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include <bedrocktools/sdk/Memory.hpp>
@@ -192,6 +193,14 @@ void renderFace(FaceFn original, void* tessellator, void* meshTessellator, const
     const std::size_t first = mesh.positions().size();
     original(tessellator, meshTessellator, block, position, texture);
     relaxNewVertices(tessellator, *build, mesh, first);
+
+    // Diagnostics: a short line every 50000 smoothed faces, so the log shows the hook is alive.
+    static std::atomic<std::uint64_t> faces{0};
+    const auto count = faces.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count == 1 || count % 50000 == 0) {
+        pl::log::Logger::getOrCreate("NoCubesLite").info(
+            "faces smoothed: {} (own tessellator: {})", count, build->builder->tessellator() == meshTessellator);
+    }
 }
 
 template <int Face>
@@ -220,9 +229,17 @@ bool pipelineDetour(const void* block, bool onlyNew) {
     if (!native || !block || !g_enabled.load(std::memory_order_relaxed) || !bedrocktools::core::terrain::current())
         return native;
     if (!smoothable(classify(block))) return native;
-    // Every block we smooth is a full cube by name, so always use the old per-face path
-    // (grass and logs do not have shape 0, which left them unmoved before).
-    return false;
+    const void* graphics = g_blockGraphics ? g_blockGraphics(block) : nullptr;
+    if (!graphics) return native;
+    const auto shape = field<std::uint32_t>(graphics, bedrocktools::sdk::offsets::BlockGraphics::mBlockShape);
+    // Diagnostics: say once per block type what shape it has.
+    thread_local std::unordered_set<const void*> seen;
+    if (seen.insert(block).second) {
+        const auto name = static_cast<const bedrocktools::sdk::Block*>(block)->fullNameView();
+        pl::log::Logger::getOrCreate("NoCubesLite").info("smooth block {} shape={} onlyNew={}", std::string(name),
+                                                        shape, onlyNew);
+    }
+    return shape != 0;  // shape 0 is a plain cube: use the old path
 }
 
 template <typename Fn>
@@ -280,6 +297,10 @@ void NoCubesModule::installHooks() {
 
     m_hooked = g_pipelineHook != nullptr;
     for (const auto& hook : g_faceHooks) m_hooked = m_hooked && hook.handle;
+    pl::log::Logger::getOrCreate("NoCubesLite").info(
+        "hooks: pipeline={} faces={}{}{}{}{}{} hooked={}", g_pipelineHook != nullptr, g_faceHooks[0].handle != nullptr,
+        g_faceHooks[1].handle != nullptr, g_faceHooks[2].handle != nullptr, g_faceHooks[3].handle != nullptr,
+        g_faceHooks[4].handle != nullptr, g_faceHooks[5].handle != nullptr, m_hooked);
 }
 
 void NoCubesModule::onInit() {
