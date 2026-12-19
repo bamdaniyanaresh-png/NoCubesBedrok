@@ -276,10 +276,13 @@ float cornerNoise(int x, int z) {
 }
 
 float cornerHeight(int cx, int cz) {
-    const float base = 0.2f * std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
-    const float height = base * (0.7f + 0.6f * cornerNoise(cx, cz));
+    // The game's own snow_layer block (about 0.125 high) is still drawn underneath and cannot be hidden from
+    // here, so our snow sits just above it. Only the part above that is pressed down by footsteps.
+    constexpr float kRealLayer = 0.135f;
+    const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
+    const float extra = 0.2f * scale * (0.6f + 0.8f * cornerNoise(cx, cz));
     const float depth = std::clamp(cornerDepth(cx, cz), 0.0f, 1.0f);
-    return height * (1.0f - 0.9f * depth);
+    return kRealLayer + extra * (1.0f - depth);
 }
 
 const void* snowTexture() {
@@ -303,12 +306,79 @@ const void* snowBlockPtr() {
     return block ? block : g_snowLayerBlock.load(std::memory_order_acquire);
 }
 
-// Writes one snow face for the cell above the host block, flattens it onto the grid, lets terrain
-// smoothing move it like the host, then lifts the top corners by the snow depth.
-void emitSnowFace(int face, FaceFn fn, void* blockTessellator, void* meshTessellator, const void* snowBlock,
-                  const Vec3Raw* hostPosition, const void* texture, const bedrocktools::core::terrain::Build& build,
-                  bedrocktools::sdk::MeshData& mesh, int hostY, bool relaxLikeHost) {
-    if (!fn) return;
+// Writes the snow face and glues it to the host: every snow corner is the host's corner (after any
+// terrain smoothing) lifted by the snow depth. That way the snow can never drift away from the ground.
+struct HostFace {
+    bool ok = false;
+    int hx = 0, hy = 0, hz = 0;
+    int cornerX[4] = {}, cornerZ[4] = {};
+};
+
+HostFace readHostFace(const bedrocktools::core::terrain::Build& build, bedrocktools::sdk::MeshData& mesh,
+                      std::size_t first) {
+    HostFace host;
+    const auto verts = mesh.positions();
+    if (verts.size() < first + 4) return host;
+    const BlockPosRaw chunk = build.geometry->position();
+    float minX = 1e9f, maxX = -1e9f, minZ = 1e9f, maxZ = -1e9f;
+    const float worldY = verts[first].y + static_cast<float>(chunk.y);
+    for (std::size_t i = 0; i < 4; ++i) {
+        const float x = verts[first + i].x + static_cast<float>(chunk.x);
+        const float z = verts[first + i].z + static_cast<float>(chunk.z);
+        minX = std::min(minX, x);
+        maxX = std::max(maxX, x);
+        minZ = std::min(minZ, z);
+        maxZ = std::max(maxZ, z);
+        host.cornerX[i] = static_cast<int>(std::lround(x));
+        host.cornerZ[i] = static_cast<int>(std::lround(z));
+        constexpr float tolerance = 1.0e-3f;
+        if (std::abs(x - static_cast<float>(host.cornerX[i])) > tolerance
+            || std::abs(z - static_cast<float>(host.cornerZ[i])) > tolerance
+            || std::abs(verts[first + i].y + static_cast<float>(chunk.y) - worldY) > tolerance) return host;
+    }
+    constexpr float tolerance = 1.0e-3f;
+    if (std::abs(maxX - minX - 1.0f) > tolerance || std::abs(maxZ - minZ - 1.0f) > tolerance
+        || std::abs(worldY - std::round(worldY)) > tolerance) return host;
+    host.hx = static_cast<int>(std::lround(minX));
+    host.hz = static_cast<int>(std::lround(minZ));
+    host.hy = static_cast<int>(std::lround(worldY)) - 1;
+    host.ok = true;
+    return host;
+}
+
+void addSnow(void* blockTessellator, void* meshTessellator, const Vec3Raw* hostPosition,
+             const bedrocktools::core::terrain::Build& build, bedrocktools::sdk::MeshData& mesh,
+             std::size_t hostFirst, const HostFace& host) {
+    if (!host.ok) return;
+    void* region = field<void*>(blockTessellator, bedrocktools::sdk::offsets::BlockTessellator::mRegion);
+    if (!region) return;
+    const void* snowBlock = snowBlockPtr();
+    const void* texture = snowTexture();
+    FaceFn fn = g_faceHooks[kFaceUp].original;
+    if (!snowBlock || !texture || !fn) return;
+
+    if (cellAt(region, host.hx, host.hy, host.hz) == nocubes::Cell::Air) return;
+    // Only where the game itself has put snow. Break that snow and this one disappears with it.
+    const BlockPosRaw abovePos = {host.hx, host.hy + 1, host.hz};
+    const void* above = g_getBlock(region, &abovePos, 0);
+    if (!above || classify(above) != kSnowLayer) return;
+
+    // A fully trampled cell shows the ground underneath.
+    float lift[4];
+    float shallowest = 1.0f;
+    for (int i = 0; i < 4; ++i) {
+        lift[i] = cornerHeight(host.cornerX[i], host.cornerZ[i]);
+        shallowest = std::min(shallowest, cornerDepth(host.cornerX[i], host.cornerZ[i]));
+    }
+    if (shallowest > 0.92f) return;
+
+    Vec3Raw hostFinal[4];
+    for (int i = 0; i < 4; ++i) hostFinal[i] = mesh.positions()[hostFirst + i];
+
+    static std::atomic<int> emitted{0};
+    if (emitted.fetch_add(1) < 3)
+        dbg("snow: emitting at " + std::to_string(host.hx) + "," + std::to_string(host.hy) + "," + std::to_string(host.hz));
+
     Vec3Raw position = *hostPosition;
     position.y += 1.0f;
     const std::size_t first = mesh.positions().size();
@@ -317,88 +387,26 @@ void emitSnowFace(int face, FaceFn fn, void* blockTessellator, void* meshTessell
     if (first >= positions.size()) return;
 
     const BlockPosRaw chunk = build.geometry->position();
-    float minY = std::numeric_limits<float>::max();
-    float maxY = std::numeric_limits<float>::lowest();
-    for (std::size_t i = first; i < positions.size(); ++i) {
-        minY = std::min(minY, positions[i].y);
-        maxY = std::max(maxY, positions[i].y);
-    }
-    thread_local std::vector<float> lift;
-    lift.assign(positions.size() - first, 0.0f);
+    auto colors = mesh.colors();
     for (std::size_t i = first; i < positions.size(); ++i) {
         const int cx = static_cast<int>(std::lround(positions[i].x + static_cast<float>(chunk.x)));
         const int cz = static_cast<int>(std::lround(positions[i].z + static_cast<float>(chunk.z)));
-        const bool top = face == kFaceUp || (maxY > minY && positions[i].y > 0.5f * (minY + maxY));
-        lift[i - first] = top ? cornerHeight(cx, cz) : 0.0f;
-        positions[i].x = static_cast<float>(cx - chunk.x);
-        positions[i].z = static_cast<float>(cz - chunk.z);
-        positions[i].y = static_cast<float>(hostY + 1 - chunk.y);
-    }
-    // The game may tint the face with the biome colour (green grass). Snow is white, so strip the tint but
-    // keep the brightness (light and ambient occlusion live in the same colour).
-    auto colors = mesh.colors();
-    for (std::size_t i = first; i < positions.size() && i < colors.size(); ++i) {
-        const std::uint32_t c = colors[i];
-        const std::uint32_t m = std::max({c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu});
-        colors[i] = (c & 0xFF000000u) | (m << 16) | (m << 8) | m;
-    }
-    if (relaxLikeHost) relaxNewVertices(blockTessellator, build, mesh, first);
-    positions = mesh.mutablePositions();
-    for (std::size_t i = first; i < positions.size(); ++i) positions[i].y += lift[i - first];
-}
-
-void addSnow(void* blockTessellator, void* meshTessellator, const Vec3Raw* hostPosition,
-             const bedrocktools::core::terrain::Build& build, bedrocktools::sdk::MeshData& mesh,
-             std::size_t hostFirst, bool relaxLikeHost) {
-    void* region = field<void*>(blockTessellator, bedrocktools::sdk::offsets::BlockTessellator::mRegion);
-    if (!region) return;
-    const void* snowBlock = snowBlockPtr();
-    const void* texture = snowTexture();
-    if (!snowBlock || !texture) return;
-
-    // The host's top face tells us which cell we are standing on.
-    const auto verts = mesh.positions();
-    if (verts.size() < hostFirst + 4) return;
-    const BlockPosRaw chunk = build.geometry->position();
-    float minX = 1e9f, maxX = -1e9f, minZ = 1e9f, maxZ = -1e9f;
-    const float worldY = verts[hostFirst].y + static_cast<float>(chunk.y);
-    for (std::size_t i = hostFirst; i < hostFirst + 4; ++i) {
-        minX = std::min(minX, verts[i].x + static_cast<float>(chunk.x));
-        maxX = std::max(maxX, verts[i].x + static_cast<float>(chunk.x));
-        minZ = std::min(minZ, verts[i].z + static_cast<float>(chunk.z));
-        maxZ = std::max(maxZ, verts[i].z + static_cast<float>(chunk.z));
-        if (std::abs(verts[i].y + static_cast<float>(chunk.y) - worldY) > 1.0e-3f) return;
-    }
-    constexpr float tolerance = 1.0e-3f;
-    const int hx = static_cast<int>(std::lround(minX));
-    const int hz = static_cast<int>(std::lround(minZ));
-    const int hy = static_cast<int>(std::lround(worldY)) - 1;
-    if (std::abs(minX - hx) > tolerance || std::abs(minZ - hz) > tolerance || std::abs(maxX - minX - 1.0f) > tolerance
-        || std::abs(maxZ - minZ - 1.0f) > tolerance || std::abs(worldY - std::round(worldY)) > tolerance) return;
-
-    if (cellAt(region, hx, hy, hz) == nocubes::Cell::Air) return;
-    // Only where the game itself has put snow. Break that snow and this one disappears with it.
-    const BlockPosRaw abovePos = {hx, hy + 1, hz};
-    const void* above = g_getBlock(region, &abovePos, 0);
-    if (!above || classify(above) != kSnowLayer) return;
-
-    // A fully trampled cell shows the ground underneath.
-    if (std::min({cornerDepth(hx, hz), cornerDepth(hx + 1, hz), cornerDepth(hx, hz + 1), cornerDepth(hx + 1, hz + 1)})
-        > 0.92f) return;
-
-    static std::atomic<int> emitted{0};
-    if (emitted.fetch_add(1) < 3) dbg("snow: emitting at " + std::to_string(hx) + "," + std::to_string(hy) + "," + std::to_string(hz));
-    emitSnowFace(kFaceUp, g_faceHooks[kFaceUp].original, blockTessellator, meshTessellator, snowBlock, hostPosition,
-                 texture, build, mesh, hy, relaxLikeHost);
-
-    // Walls, where the ground next door is lower: North -z, South +z, West -x, East +x.
-    struct Side { int face; int dx; int dz; };
-    constexpr Side sides[4] = {{2, 0, -1}, {3, 0, 1}, {4, -1, 0}, {5, 1, 0}};
-    for (const Side& side : sides) {
-        if (cellAt(region, hx + side.dx, hy + 1, hz + side.dz) != nocubes::Cell::Air) continue;
-        if (cellAt(region, hx + side.dx, hy, hz + side.dz) != nocubes::Cell::Air) continue;
-        emitSnowFace(side.face, g_faceHooks[side.face].original, blockTessellator, meshTessellator, snowBlock,
-                     hostPosition, texture, build, mesh, hy, relaxLikeHost);
+        int match = -1;
+        for (int j = 0; j < 4; ++j) {
+            if (host.cornerX[j] == cx && host.cornerZ[j] == cz) { match = j; break; }
+        }
+        if (match < 0) {  // not one of the host's corners: pull it back flat so nothing sticks out
+            positions[i] = hostFinal[0];
+            continue;
+        }
+        positions[i] = hostFinal[match];
+        positions[i].y += lift[match];
+        // Strip the biome tint (green grass) but keep the brightness.
+        if (i < colors.size()) {
+            const std::uint32_t c = colors[i];
+            const std::uint32_t m = std::max({c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu});
+            colors[i] = (c & 0xFF000000u) | (m << 16) | (m << 8) | m;
+        }
     }
 }
 
@@ -516,16 +524,15 @@ void renderFace(int face, FaceFn original, void* tessellator, void* meshTessella
     original(tessellator, meshTessellator, block, position, texture);
     const std::size_t written = mesh.positions().size() - first;
 
-    // Snow first: it needs to see the host face while it is still on the block grid.
-    if (snowHost && written != 4) {
+    // Read the host's grid corners before smoothing moves them, then smooth, then glue the snow on top.
+    HostFace hostFace;
+    if (snowHost && written == 4) hostFace = readHostFace(*build, mesh, first);
+    else if (snowHost) {
         static std::atomic<int> odd{0};
         if (odd.fetch_add(1) < 3) dbg("snow: host top face wrote " + std::to_string(written) + " vertices (need 4)");
     }
-    if (snowHost && written == 4) addSnow(tessellator, meshTessellator, position, *build, mesh, first, smooth);
-    if (smooth) {
-        // Only the host's own vertices; snow vertices were already handled above.
-        relaxNewVertices(tessellator, *build, mesh, first, first + written);
-    }
+    if (smooth) relaxNewVertices(tessellator, *build, mesh, first, first + written);
+    if (hostFace.ok) addSnow(tessellator, meshTessellator, position, *build, mesh, first, hostFace);
 
     // Diagnostics: a short line every 50000 smoothed faces, so the log shows the hook is alive.
     static std::atomic<std::uint64_t> faces{0};
