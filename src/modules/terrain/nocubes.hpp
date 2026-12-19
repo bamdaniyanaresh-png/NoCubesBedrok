@@ -32,5 +32,10 @@ private:
     bool m_smoothSand = true;    // sand, sandstone, terracotta
     bool m_smoothNether = true;  // netherrack, soul sand, end stone, basalt, blackstone
     bool m_smoothWood = true;    // planks, logs, wood, stems, bamboo blocks
+    bool m_smoothTerrain = true; // master switch for the smoothing above
+    bool m_snow = true;          // snow layer on top of blocks in cold biomes
+    bool m_snowTrail = true;     // players and mobs leave a path in the snow
+    float m_snowScale = 1.0f;    // thickness of the snow layer
+    float m_trailSpeed = 0.5f;   // how fast paths fill back in
     float m_strength = 1.0f;     // 1 = full smoothing, lower values keep some of the cube shape
 };

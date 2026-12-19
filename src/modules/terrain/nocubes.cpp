@@ -13,7 +13,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <limits>
+#include <vector>
+#include <bedrocktools/sdk/client/ClientInstance.hpp>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -36,7 +40,26 @@ using BlockSourceIsSolidBlockingBlockFn = bool (*)(void*, const BlockPosRaw*);
 using PipelineFn = bool (*)(const void*, bool);
 using BlockGraphicsFn = const void* (*)(const void*);
 
-std::atomic_bool g_enabled{false};
+using BiomeFn = void* (*)(void*, const void*);
+using BiomeTempFn = float (*)(void*, void*, const void*);
+using TextureFn = const void* (*)(const void*, const BlockPosRaw*, std::size_t, std::uint32_t);
+using SetDirtyFn = void (*)(bedrocktools::sdk::RenderChunkCoordinator*, const BlockPosRaw*, const BlockPosRaw*, bool, bool, bool);
+using ActorListFn = std::vector<void*> (*)(const void*);
+
+std::atomic_bool g_enabled{false};   // whole module on
+std::atomic_bool g_smooth{true};     // terrain smoothing on
+std::atomic_bool g_snow{true};       // snow layer on
+std::atomic_bool g_trail{true};      // footprints / trails on
+std::atomic<float> g_snowScale{1.0f};
+std::atomic<float> g_trailSpeed{0.5f};
+BiomeFn g_getBiome = nullptr;
+BiomeTempFn g_biomeTemp = nullptr;
+TextureFn g_getTexture = nullptr;
+SetDirtyFn g_setDirty = nullptr;
+ActorListFn g_actorList = nullptr;
+std::atomic<const void*> g_snowBlock{nullptr};       // minecraft:snow, once the game has shown us one
+std::atomic<const void*> g_snowLayerBlock{nullptr};  // minecraft:snow_layer, fallback
+std::atomic<const void*> g_snowTexture{nullptr};
 std::atomic_bool g_rebuildPending{false};
 std::atomic_bool g_group[6] = {{false}, {true}, {true}, {true}, {true}, {true}};  // indexed by Group
 std::atomic<float> g_strength{1.0f};
@@ -130,6 +153,8 @@ Group classify(const void* block) {
     if (found != cache.end()) return found->second;
     const auto name = static_cast<const bedrocktools::sdk::Block*>(block)->fullNameView();
     const Group group = (name.empty() || name.size() > 256) ? kOther : classifyName(name);
+    if (name == "minecraft:snow") g_snowBlock.store(block, std::memory_order_release);
+    else if (name == "minecraft:snow_layer") g_snowLayerBlock.store(block, std::memory_order_release);
     cache.emplace(block, group);
     return group;
 }
@@ -166,9 +191,11 @@ std::uint64_t cornerKey(int x, int y, int z) {
 }
 
 void relaxNewVertices(void* blockTessellator, const bedrocktools::core::terrain::Build& build,
-                      bedrocktools::sdk::MeshData& mesh, std::size_t first) {
+                      bedrocktools::sdk::MeshData& mesh, std::size_t first,
+                      std::size_t last = std::numeric_limits<std::size_t>::max()) {
     auto positions = mesh.mutablePositions();
     if (first >= positions.size()) return;
+    last = std::min(last, positions.size());
     void* region = field<void*>(blockTessellator, bedrocktools::sdk::offsets::BlockTessellator::mRegion);
     if (!region) return;
 
@@ -183,7 +210,7 @@ void relaxNewVertices(void* blockTessellator, const bedrocktools::core::terrain:
         cacheSerial = build.serial;
     }
 
-    for (std::size_t index = first; index < positions.size(); ++index) {
+    for (std::size_t index = first; index < last; ++index) {
         Vec3Raw& vertex = positions[index];
         const float worldX = vertex.x + static_cast<float>(chunk.x);
         const float worldY = vertex.y + static_cast<float>(chunk.y);
@@ -211,13 +238,279 @@ void relaxNewVertices(void* blockTessellator, const bedrocktools::core::terrain:
     }
 }
 
-void renderFace(FaceFn original, void* tessellator, void* meshTessellator, const void* block,
+
+// ---------------------------------------------------------------------------------------------
+// Snow layer: a thin, bumpy snow surface over the tops of blocks in cold biomes, with walls where the
+// ground steps down, and a trampled path where players and mobs walk.
+
+constexpr int kFaceUp = 1;
+
+struct Trample {
+    float depth = 0.0f;
+    int y = 0;
+    int bucket = 0;
+};
+
+std::mutex g_trampleMutex;
+std::unordered_map<std::uint64_t, Trample> g_trample;
+
+float trampleDepthAt(int x, int z) {
+    std::scoped_lock lock(g_trampleMutex);
+    const auto found = g_trample.find(cornerKey(x, 0, z));
+    return found == g_trample.end() ? 0.0f : found->second.depth;
+}
+
+// A corner touches four cells; its trample depth is their average, so paths have soft edges.
+float cornerDepth(int cx, int cz) {
+    return (trampleDepthAt(cx - 1, cz - 1) + trampleDepthAt(cx, cz - 1) + trampleDepthAt(cx - 1, cz)
+            + trampleDepthAt(cx, cz)) * 0.25f;
+}
+
+float cornerNoise(int x, int z) {
+    std::uint32_t h = static_cast<std::uint32_t>(x) * 374761393u + static_cast<std::uint32_t>(z) * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= h >> 16;
+    return static_cast<float>(h & 0xFFFFu) / 65535.0f;
+}
+
+float cornerHeight(int cx, int cz) {
+    const float base = 0.2f * std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
+    const float height = base * (0.7f + 0.6f * cornerNoise(cx, cz));
+    const float depth = std::clamp(cornerDepth(cx, cz), 0.0f, 1.0f);
+    return height * (1.0f - 0.9f * depth);
+}
+
+const void* snowTexture() {
+    if (const void* cached = g_snowTexture.load(std::memory_order_acquire)) return cached;
+    const void* block = g_snowBlock.load(std::memory_order_acquire);
+    if (!block) block = g_snowLayerBlock.load(std::memory_order_acquire);
+    if (!block || !g_blockGraphics || !g_getTexture) return nullptr;
+    const void* graphics = g_blockGraphics(block);
+    if (!graphics) return nullptr;
+    const BlockPosRaw origin = {0, 0, 0};
+    const void* texture = g_getTexture(graphics, &origin, kFaceUp, 0);
+    if (texture) {
+        g_snowTexture.store(texture, std::memory_order_release);
+        dbg("snow texture found");
+    }
+    return texture;
+}
+
+const void* snowBlockPtr() {
+    const void* block = g_snowBlock.load(std::memory_order_acquire);
+    return block ? block : g_snowLayerBlock.load(std::memory_order_acquire);
+}
+
+bool coldAt(void* region, int x, int y, int z, std::uint64_t serial) {
+    if (!g_getBiome || !g_biomeTemp) return false;
+    thread_local std::uint64_t cacheSerial = 0;
+    thread_local std::unordered_map<std::uint64_t, bool> cache;
+    if (cacheSerial != serial) {
+        cache.clear();
+        cacheSerial = serial;
+    }
+    const auto key = cornerKey(x, 0, z);
+    const auto found = cache.find(key);
+    if (found != cache.end()) return found->second;
+    const BlockPosRaw pos = {x, y, z};
+    void* biome = g_getBiome(region, &pos);
+    const bool cold = biome && g_biomeTemp(biome, region, &pos) < 0.15f;
+    cache.emplace(key, cold);
+    return cold;
+}
+
+// Writes one snow face for the cell above the host block, flattens it onto the grid, lets terrain
+// smoothing move it like the host, then lifts the top corners by the snow depth.
+void emitSnowFace(int face, FaceFn fn, void* blockTessellator, void* meshTessellator, const void* snowBlock,
+                  const Vec3Raw* hostPosition, const void* texture, const bedrocktools::core::terrain::Build& build,
+                  bedrocktools::sdk::MeshData& mesh, int hostY, bool relaxLikeHost) {
+    if (!fn) return;
+    Vec3Raw position = *hostPosition;
+    position.y += 1.0f;
+    const std::size_t first = mesh.positions().size();
+    fn(blockTessellator, meshTessellator, snowBlock, &position, texture);
+    auto positions = mesh.mutablePositions();
+    if (first >= positions.size()) return;
+
+    const BlockPosRaw chunk = build.geometry->position();
+    float minY = std::numeric_limits<float>::max();
+    float maxY = std::numeric_limits<float>::lowest();
+    for (std::size_t i = first; i < positions.size(); ++i) {
+        minY = std::min(minY, positions[i].y);
+        maxY = std::max(maxY, positions[i].y);
+    }
+    thread_local std::vector<float> lift;
+    lift.assign(positions.size() - first, 0.0f);
+    for (std::size_t i = first; i < positions.size(); ++i) {
+        const int cx = static_cast<int>(std::lround(positions[i].x + static_cast<float>(chunk.x)));
+        const int cz = static_cast<int>(std::lround(positions[i].z + static_cast<float>(chunk.z)));
+        const bool top = face == kFaceUp || (maxY > minY && positions[i].y > 0.5f * (minY + maxY));
+        lift[i - first] = top ? cornerHeight(cx, cz) : 0.0f;
+        positions[i].x = static_cast<float>(cx - chunk.x);
+        positions[i].z = static_cast<float>(cz - chunk.z);
+        positions[i].y = static_cast<float>(hostY + 1 - chunk.y);
+    }
+    if (relaxLikeHost) relaxNewVertices(blockTessellator, build, mesh, first);
+    positions = mesh.mutablePositions();
+    for (std::size_t i = first; i < positions.size(); ++i) positions[i].y += lift[i - first];
+}
+
+void addSnow(void* blockTessellator, void* meshTessellator, const Vec3Raw* hostPosition,
+             const bedrocktools::core::terrain::Build& build, bedrocktools::sdk::MeshData& mesh,
+             std::size_t hostFirst, bool relaxLikeHost) {
+    void* region = field<void*>(blockTessellator, bedrocktools::sdk::offsets::BlockTessellator::mRegion);
+    if (!region) return;
+    const void* snowBlock = snowBlockPtr();
+    const void* texture = snowTexture();
+    if (!snowBlock || !texture) return;
+
+    // The host's top face tells us which cell we are standing on.
+    const auto verts = mesh.positions();
+    if (verts.size() < hostFirst + 4) return;
+    const BlockPosRaw chunk = build.geometry->position();
+    float minX = 1e9f, maxX = -1e9f, minZ = 1e9f, maxZ = -1e9f;
+    const float worldY = verts[hostFirst].y + static_cast<float>(chunk.y);
+    for (std::size_t i = hostFirst; i < hostFirst + 4; ++i) {
+        minX = std::min(minX, verts[i].x + static_cast<float>(chunk.x));
+        maxX = std::max(maxX, verts[i].x + static_cast<float>(chunk.x));
+        minZ = std::min(minZ, verts[i].z + static_cast<float>(chunk.z));
+        maxZ = std::max(maxZ, verts[i].z + static_cast<float>(chunk.z));
+        if (std::abs(verts[i].y + static_cast<float>(chunk.y) - worldY) > 1.0e-3f) return;
+    }
+    constexpr float tolerance = 1.0e-3f;
+    const int hx = static_cast<int>(std::lround(minX));
+    const int hz = static_cast<int>(std::lround(minZ));
+    const int hy = static_cast<int>(std::lround(worldY)) - 1;
+    if (std::abs(minX - hx) > tolerance || std::abs(minZ - hz) > tolerance || std::abs(maxX - minX - 1.0f) > tolerance
+        || std::abs(maxZ - minZ - 1.0f) > tolerance || std::abs(worldY - std::round(worldY)) > tolerance) return;
+
+    if (cellAt(region, hx, hy, hz) == nocubes::Cell::Air) return;
+    if (cellAt(region, hx, hy + 1, hz) != nocubes::Cell::Air) return;  // covered: leaves, blocks, roofs
+    if (!coldAt(region, hx, hy, hz, build.serial)) return;
+
+    // A fully trampled cell shows the ground underneath.
+    if (std::min({cornerDepth(hx, hz), cornerDepth(hx + 1, hz), cornerDepth(hx, hz + 1), cornerDepth(hx + 1, hz + 1)})
+        > 0.92f) return;
+
+    static std::atomic<int> emitted{0};
+    if (emitted.fetch_add(1) < 3) dbg("snow: emitting at " + std::to_string(hx) + "," + std::to_string(hy) + "," + std::to_string(hz));
+    emitSnowFace(kFaceUp, g_faceHooks[kFaceUp].original, blockTessellator, meshTessellator, snowBlock, hostPosition,
+                 texture, build, mesh, hy, relaxLikeHost);
+
+    // Walls, where the ground next door is lower: North -z, South +z, West -x, East +x.
+    struct Side { int face; int dx; int dz; };
+    constexpr Side sides[4] = {{2, 0, -1}, {3, 0, 1}, {4, -1, 0}, {5, 1, 0}};
+    for (const Side& side : sides) {
+        if (cellAt(region, hx + side.dx, hy + 1, hz + side.dz) != nocubes::Cell::Air) continue;
+        if (cellAt(region, hx + side.dx, hy, hz + side.dz) != nocubes::Cell::Air) continue;
+        emitSnowFace(side.face, g_faceHooks[side.face].original, blockTessellator, meshTessellator, snowBlock,
+                     hostPosition, texture, build, mesh, hy, relaxLikeHost);
+    }
+}
+
+// Called every frame: stamps footprints where creatures stand, lets old ones fill back in, and asks the
+// renderer to rebuild only the few chunk pieces that changed.
+void updateTrail(bedrocktools::sdk::ClientInstance* client) {
+    if (!g_enabled.load(std::memory_order_relaxed) || !g_snow.load(std::memory_order_relaxed)
+        || !g_trail.load(std::memory_order_relaxed) || !g_setDirty || !client) return;
+    auto* player = client->localPlayer();
+    if (!player) return;
+
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = std::clamp(std::chrono::duration<float>(now - last).count(), 0.0f, 0.25f);
+    last = now;
+
+    struct Walker { float x, y, z; };
+    std::vector<Walker> walkers;
+    const auto playerPos = player->position();
+    walkers.push_back({playerPos.x, playerPos.y, playerPos.z});
+    if (g_actorList) {
+        if (const auto* level = player->level()) {
+            const auto actors = g_actorList(level);
+            std::size_t checked = 0;
+            for (void* raw : actors) {
+                if (!raw || raw == player || ++checked > 96) continue;
+                const auto* actor = static_cast<const bedrocktools::sdk::Actor*>(raw);
+                const auto box = actor->bounds();
+                const float width = box.max.x - box.min.x;
+                const float height = box.max.y - box.min.y;
+                if (width < 0.3f || height < 0.8f || width > 4.0f) continue;  // skips items, arrows, orbs
+                const auto pos = actor->position();
+                const float dx = pos.x - playerPos.x;
+                const float dz = pos.z - playerPos.z;
+                if (dx * dx + dz * dz > 48.0f * 48.0f) continue;
+                walkers.push_back({pos.x, pos.y, pos.z});
+            }
+        }
+    }
+
+    struct Dirty { int x, y, z; };
+    std::vector<Dirty> dirty;
+    {
+        std::scoped_lock lock(g_trampleMutex);
+        for (const Walker& walker : walkers) {
+            const int cx = static_cast<int>(std::floor(walker.x));
+            const int cz = static_cast<int>(std::floor(walker.z));
+            for (int x = cx - 2; x <= cx + 2; ++x) {
+                for (int z = cz - 2; z <= cz + 2; ++z) {
+                    const float dx = static_cast<float>(x) + 0.5f - walker.x;
+                    const float dz = static_cast<float>(z) + 0.5f - walker.z;
+                    const float depth = std::clamp(1.0f - std::sqrt(dx * dx + dz * dz) / 1.6f, 0.0f, 1.0f);
+                    if (depth <= 0.0f) continue;
+                    Trample& cell = g_trample[cornerKey(x, 0, z)];
+                    if (depth > cell.depth) {
+                        cell.depth = depth;
+                        cell.y = static_cast<int>(std::floor(walker.y));
+                    }
+                }
+            }
+        }
+        const float recover = dt * 0.04f * std::clamp(g_trailSpeed.load(std::memory_order_relaxed), 0.05f, 1.0f);
+        if (g_trample.size() > 30000) g_trample.clear();
+        for (auto it = g_trample.begin(); it != g_trample.end();) {
+            Trample& cell = it->second;
+            cell.depth -= recover;
+            const int bucket = cell.depth <= 0.0f ? 0 : 1 + static_cast<int>(cell.depth * 6.0f);
+            if (bucket != cell.bucket) {
+                cell.bucket = bucket;
+                constexpr std::uint64_t bias = 1u << 20;
+                constexpr std::uint64_t mask = (1u << 21) - 1;
+                const int x = static_cast<int>(((it->first >> 42) & mask) - bias);
+                const int z = static_cast<int>((it->first & mask) - bias);
+                dirty.push_back({x, cell.y, z});
+            }
+            if (cell.depth <= 0.0f) it = g_trample.erase(it);
+            else ++it;
+        }
+    }
+    if (dirty.empty()) return;
+    if (dirty.size() > 48) dirty.resize(48);  // the rest follows on the next frames
+
+    auto* renderer = client->levelRenderer();
+    if (!renderer) return;
+    for (const Dirty& d : dirty) {
+        const BlockPosRaw lo = {d.x - 1, d.y - 5, d.z - 1};
+        const BlockPosRaw hi = {d.x + 1, d.y + 4, d.z + 1};
+        renderer->forEachChunkCoordinator([&](auto& coordinator) { g_setDirty(&coordinator, &lo, &hi, true, false, false); });
+    }
+}
+
+void renderFace(int face, FaceFn original, void* tessellator, void* meshTessellator, const void* block,
                 const Vec3Raw* position, const void* texture) {
     if (!original) return;
     const auto* build = bedrocktools::core::terrain::current();
     if (!g_enabled.load(std::memory_order_relaxed) || !tessellator || !meshTessellator || !block || !position
-        || !g_getBlock || !g_isSolidBlocking || !build || !build->builder || !build->geometry
-        || !smoothable(classify(block))) {
+        || !g_getBlock || !g_isSolidBlocking || !build || !build->builder || !build->geometry) {
+        original(tessellator, meshTessellator, block, position, texture);
+        return;
+    }
+
+    const Group group = classify(block);
+    const bool smooth = g_smooth.load(std::memory_order_relaxed) && smoothable(group);
+    const bool snowHost = face == kFaceUp && g_snow.load(std::memory_order_relaxed) && group != kAir
+                          && group != kPartial;
+    if (!smooth && !snowHost) {
         original(tessellator, meshTessellator, block, position, texture);
         return;
     }
@@ -225,19 +518,31 @@ void renderFace(FaceFn original, void* tessellator, void* meshTessellator, const
     auto& mesh = static_cast<bedrocktools::sdk::Tessellator*>(meshTessellator)->meshData();
     const std::size_t first = mesh.positions().size();
     original(tessellator, meshTessellator, block, position, texture);
-    relaxNewVertices(tessellator, *build, mesh, first);
+    const std::size_t written = mesh.positions().size() - first;
+
+    // Snow first: it needs to see the host face while it is still on the block grid.
+    if (snowHost && written != 4) {
+        static std::atomic<int> odd{0};
+        if (odd.fetch_add(1) < 3) dbg("snow: host top face wrote " + std::to_string(written) + " vertices (need 4)");
+    }
+    if (snowHost && written == 4) addSnow(tessellator, meshTessellator, position, *build, mesh, first, smooth);
+    if (smooth) {
+        // Only the host's own vertices; snow vertices were already handled above.
+        relaxNewVertices(tessellator, *build, mesh, first, first + written);
+    }
 
     // Diagnostics: a short line every 50000 smoothed faces, so the log shows the hook is alive.
     static std::atomic<std::uint64_t> faces{0};
     const auto count = faces.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count == 1 || count % 50000 == 0) {
-        dbg("faces smoothed: " + std::to_string(count) + " ownTess=" + std::to_string(build->builder->tessellator() == meshTessellator));
+    if (count == 1 || count % 200000 == 0) {
+        dbg("faces: " + std::to_string(count) + " snowTexture=" + std::to_string(g_snowTexture.load() != nullptr)
+            + " snowBlock=" + std::to_string(snowBlockPtr() != nullptr));
     }
 }
 
 template <int Face>
 void faceTrampoline(void* a0, void* a1, const void* a2, const Vec3Raw* a3, const void* a4) {
-    renderFace(g_faceHooks[Face].original, a0, a1, a2, a3, a4);
+    renderFace(Face, g_faceHooks[Face].original, a0, a1, a2, a3, a4);
 }
 
 constexpr std::array<bedrocktools::memory::SignatureId, 6> kFaceSignatures = {
@@ -260,7 +565,10 @@ bool pipelineDetour(const void* block, bool onlyNew) {
     const bool native = g_pipelineOriginal(block, onlyNew);
     if (!native || !block || !g_enabled.load(std::memory_order_relaxed) || !bedrocktools::core::terrain::current())
         return native;
-    if (!smoothable(classify(block))) return native;
+    const Group group = classify(block);
+    const bool wanted = (g_smooth.load(std::memory_order_relaxed) && smoothable(group))
+                        || (g_snow.load(std::memory_order_relaxed) && group != kAir && group != kPartial);
+    if (!wanted) return native;
     const void* graphics = g_blockGraphics ? g_blockGraphics(block) : nullptr;
     if (!graphics) return native;
     const auto shape = field<std::uint32_t>(graphics, bedrocktools::sdk::offsets::BlockGraphics::mBlockShape);
@@ -288,7 +596,7 @@ void rebuildPendingMeshes(bedrocktools::sdk::ClientInstance* client) {
 }  // namespace
 
 NoCubesModule::NoCubesModule()
-    : Module("NoCubes", "Smooth, rounded terrain instead of cubes. Visual only.") {}
+    : Module("NoCubes", "Smooth, rounded terrain and a realistic snow layer with footpaths. Visual only.") {}
 
 NoCubesModule::~NoCubesModule() {
     g_enabled.store(false, std::memory_order_relaxed);
@@ -302,6 +610,13 @@ void NoCubesModule::applySettings() {
     g_group[kWood].store(m_smoothWood, std::memory_order_relaxed);
     m_strength = std::clamp(m_strength, 0.05f, 1.0f);
     g_strength.store(m_strength, std::memory_order_relaxed);
+    g_smooth.store(m_smoothTerrain, std::memory_order_relaxed);
+    g_snow.store(m_snow, std::memory_order_relaxed);
+    g_trail.store(m_snowTrail, std::memory_order_relaxed);
+    m_snowScale = std::clamp(m_snowScale, 0.1f, 5.0f);
+    g_snowScale.store(m_snowScale, std::memory_order_relaxed);
+    m_trailSpeed = std::clamp(m_trailSpeed, 0.05f, 1.0f);
+    g_trailSpeed.store(m_trailSpeed, std::memory_order_relaxed);
 }
 
 void NoCubesModule::installHooks() {
@@ -314,6 +629,16 @@ void NoCubesModule::installHooks() {
     g_blockGraphics = reinterpret_cast<BlockGraphicsFn>(
         bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::BlockGraphicsForBlock));
     if (!g_getBlock || !g_isSolidBlocking || !g_blockGraphics || !bedrocktools::core::terrain::install()) return;
+
+    // Snow needs a few more functions; if any is missing only snow is off, smoothing still works.
+    g_getBiome = reinterpret_cast<BiomeFn>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::BlockSourceGetBiome));
+    g_biomeTemp = reinterpret_cast<BiomeTempFn>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::BiomeGetTemperature));
+    g_getTexture = reinterpret_cast<TextureFn>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::BlockGraphicsGetTexture));
+    g_setDirty = reinterpret_cast<SetDirtyFn>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::RenderChunkCoordinatorSetDirty));
+    g_actorList = reinterpret_cast<ActorListFn>(bedrocktools::memory::resolve(bedrocktools::memory::SignatureId::LevelGetRuntimeActorList));
+    dbg("snow fns: biome=" + std::to_string(g_getBiome != nullptr) + " temp=" + std::to_string(g_biomeTemp != nullptr)
+        + " texture=" + std::to_string(g_getTexture != nullptr) + " dirty=" + std::to_string(g_setDirty != nullptr)
+        + " actors=" + std::to_string(g_actorList != nullptr));
 
     if (!g_pipelineHook) {
         g_pipelineHook = installHook(bedrocktools::memory::SignatureId::BlockTessellatorPipelineUseNewTessellation,
@@ -340,7 +665,10 @@ void NoCubesModule::onInit() {
     setMasterEnabled(true);
     applySettings();
     bedrocktools::events::bus().subscribe<bedrocktools::events::ClientInstanceUpdateEvent>(
-        [](auto& event) { rebuildPendingMeshes(event.clientInstance); });
+        [](auto& event) {
+            rebuildPendingMeshes(event.clientInstance);
+            updateTrail(event.clientInstance);
+        });
 }
 
 void NoCubesModule::onEnable() {
@@ -364,6 +692,11 @@ void NoCubesModule::loadConfig(const nlohmann::json& j) {
     if (j.contains("m_smoothSand")) m_smoothSand = j["m_smoothSand"].get<bool>();
     if (j.contains("m_smoothNether")) m_smoothNether = j["m_smoothNether"].get<bool>();
     if (j.contains("m_smoothWood")) m_smoothWood = j["m_smoothWood"].get<bool>();
+    if (j.contains("m_smoothTerrain")) m_smoothTerrain = j["m_smoothTerrain"].get<bool>();
+    if (j.contains("m_snow")) m_snow = j["m_snow"].get<bool>();
+    if (j.contains("m_snowTrail")) m_snowTrail = j["m_snowTrail"].get<bool>();
+    if (j.contains("m_snowScale")) m_snowScale = j["m_snowScale"].get<float>();
+    if (j.contains("m_trailSpeed")) m_trailSpeed = j["m_trailSpeed"].get<float>();
     if (j.contains("m_strength")) m_strength = j["m_strength"].get<float>();
     applySettings();
     // Changed settings only show up once the chunks are built again.
@@ -377,5 +710,10 @@ void NoCubesModule::saveConfig(nlohmann::json& j) {
     j["m_smoothSand"] = m_smoothSand;
     j["m_smoothNether"] = m_smoothNether;
     j["m_smoothWood"] = m_smoothWood;
+    j["m_smoothTerrain"] = m_smoothTerrain;
+    j["m_snow"] = m_snow;
+    j["m_snowTrail"] = m_snowTrail;
+    j["m_snowScale"] = m_snowScale;
+    j["m_trailSpeed"] = m_trailSpeed;
     j["m_strength"] = m_strength;
 }
