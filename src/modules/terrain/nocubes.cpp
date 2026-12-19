@@ -20,6 +20,7 @@
 #include <bedrocktools/sdk/client/ClientInstance.hpp>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -82,6 +83,10 @@ void dbg(const std::string& line) {
     static int written = 0;
     std::scoped_lock lock(mutex);
     if (written++ > 400) return;
+    if (written == 1) {
+        std::error_code ec;
+        std::filesystem::create_directories("/sdcard/games/NoCubesLite", ec);
+    }
     if (FILE* f = std::fopen("/sdcard/games/NoCubesLite/debug.txt", written == 1 ? "w" : "a")) {
         std::fputs(line.c_str(), f);
         std::fputc('\n', f);
@@ -171,7 +176,10 @@ nocubes::Cell cellAt(void* region, int x, int y, int z) {
     if (!block) return nocubes::Cell::Unknown;
     const Group group = classify(block);
     if (smoothable(group)) return nocubes::Cell::Smooth;
-    if (group == kAir || group == kSnowLayer) return nocubes::Cell::Air;
+    if (group == kAir) return nocubes::Cell::Air;
+    // Real snow layers are plates the game draws on the flat block grid. Keep the ground under them flat
+    // too, otherwise smoothing pulls the ground away and the plates hang in the air.
+    if (group == kSnowLayer) return nocubes::Cell::Hard;
     if (group == kPartial) return nocubes::Cell::Hard;
     // Anything else that is a full solid cube stays a cube; everything see-through counts as air.
     return g_isSolidBlocking(region, &pos) ? nocubes::Cell::Hard : nocubes::Cell::Air;
