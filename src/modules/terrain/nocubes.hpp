@@ -31,6 +31,7 @@ private:
     bool m_smoothSoil = true;    // grass, dirt, podzol, mycelium, mud, clay, gravel, snow
     bool m_smoothSand = true;    // sand, sandstone, terracotta
     bool m_smoothNether = true;  // netherrack, soul sand, end stone, basalt, blackstone
+    bool m_smoothIce = true;     // ice, packed ice, blue ice
     bool m_smoothWood = true;    // planks, logs, wood, stems, bamboo blocks
     bool m_smoothTerrain = true; // master switch for the smoothing above
     bool m_snow = true;          // snow layer on top of blocks in cold biomes
