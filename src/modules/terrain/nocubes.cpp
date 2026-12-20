@@ -359,6 +359,7 @@ void reshapeSnowLayer(int face, const bedrocktools::core::terrain::Build& build,
     const float worldMin = minY + static_cast<float>(chunk.y);
     const float worldMax = maxY + static_cast<float>(chunk.y);
     // Up face: all corners are at the top. Side faces: the lower edge sits on the block floor.
+    auto colors = mesh.colors();
     const float cellY = face == kFaceUp ? std::floor(worldMax - tolerance) : std::round(worldMin);
     const float realHeight = worldMax - cellY;
     if (realHeight <= tolerance || realHeight > 1.0f + tolerance) return;
@@ -370,9 +371,22 @@ void reshapeSnowLayer(int face, const bedrocktools::core::terrain::Build& build,
         const int cz = static_cast<int>(std::lround(worldZ));
         if (std::abs(worldX - static_cast<float>(cx)) > tolerance || std::abs(worldZ - static_cast<float>(cz)) > tolerance)
             continue;
-        const bool top = face == kFaceUp || positions[i].y + static_cast<float>(chunk.y) > cellY + 0.5f * realHeight;
-        if (!top) continue;
-        positions[i].y = cellY + snowTop(cx, cz) - static_cast<float>(chunk.y);
+        const bool isTop = face == kFaceUp || positions[i].y + static_cast<float>(chunk.y) > cellY + 0.5f * realHeight;
+        if (!isTop) continue;
+        const float top = snowTop(cx, cz);
+        positions[i].y = cellY + top - static_cast<float>(chunk.y);
+        // Seen from above a pit and a hill are lit the same, so darken the low corners a little: pressed
+        // snow now shows up as a shaded dent, and the soft hills get a gentle light-and-shade too.
+        if (i < colors.size()) {
+            const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
+            const float level = std::clamp(top / (0.34f * scale), 0.0f, 1.0f);
+            const float shade = 0.62f + 0.38f * level;
+            const std::uint32_t c = colors[i];
+            auto channel = [&](std::uint32_t shift) {
+                return static_cast<std::uint32_t>(std::min(255.0f, static_cast<float>((c >> shift) & 0xFFu) * shade));
+            };
+            colors[i] = (c & 0xFF000000u) | (channel(16) << 16) | (channel(8) << 8) | channel(0);
+        }
     }
 }
 
