@@ -81,17 +81,36 @@ FaceHook g_faceHooks[6] = {};
 void dbg(const std::string& line) {
     static std::mutex mutex;
     static int written = 0;
+    static std::string appFile;  // fallback inside the game's own folder, which it can always write to
     std::scoped_lock lock(mutex);
     if (written++ > 400) return;
     if (written == 1) {
         std::error_code ec;
         std::filesystem::create_directories("/sdcard/games/NoCubesLite", ec);
+        if (FILE* cmd = std::fopen("/proc/self/cmdline", "r")) {
+            char name[256] = {};
+            std::fread(name, 1, sizeof(name) - 1, cmd);
+            std::fclose(cmd);
+            if (name[0]) appFile = std::string("/sdcard/Android/data/") + name + "/files/NoCubesLite_debug.txt";
+        }
     }
-    if (FILE* f = std::fopen("/sdcard/games/NoCubesLite/debug.txt", written == 1 ? "w" : "a")) {
+    const char* mode = written == 1 ? "w" : "a";
+    bool saved = false;
+    if (FILE* f = std::fopen("/sdcard/games/NoCubesLite/debug.txt", mode)) {
         std::fputs(line.c_str(), f);
         std::fputc('\n', f);
         std::fclose(f);
+        saved = true;
     }
+    if (!appFile.empty()) {
+        if (FILE* f = std::fopen(appFile.c_str(), mode)) {
+            std::fputs(line.c_str(), f);
+            std::fputc('\n', f);
+            std::fclose(f);
+            saved = true;
+        }
+    }
+    (void)saved;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -519,6 +538,10 @@ void renderFace(int face, FaceFn original, void* tessellator, void* meshTessella
     }
 
     const Group group = classify(block);
+    if (group == kSnowLayer) {
+        static std::atomic<int> faceLogs{0};
+        if (faceLogs.fetch_add(1) < 6) dbg("snow_layer drawn through face function " + std::to_string(face));
+    }
     const bool smooth = g_smooth.load(std::memory_order_relaxed) && smoothable(group);
     const bool snowHost = face == kFaceUp && g_snow.load(std::memory_order_relaxed) && group != kAir
                           && group != kPartial && group != kSnowLayer;
@@ -577,6 +600,14 @@ bool pipelineDetour(const void* block, bool onlyNew) {
     if (!native || !block || !g_enabled.load(std::memory_order_relaxed) || !bedrocktools::core::terrain::current())
         return native;
     const Group group = classify(block);
+    if (group == kSnowLayer) {
+        // Diagnostics: how does the game draw a real snow layer?
+        static std::atomic<int> logged{0};
+        const void* graphics = g_blockGraphics ? g_blockGraphics(block) : nullptr;
+        if (logged.fetch_add(1) < 3)
+            dbg("snow_layer: native=" + std::to_string(native) + " onlyNew=" + std::to_string(onlyNew) + " shape="
+                + std::to_string(graphics ? field<std::uint32_t>(graphics, bedrocktools::sdk::offsets::BlockGraphics::mBlockShape) : 9999u));
+    }
     const bool wanted = (g_smooth.load(std::memory_order_relaxed) && smoothable(group))
                         || (g_snow.load(std::memory_order_relaxed) && group != kAir && group != kPartial && group != kSnowLayer);
     if (!wanted) return native;
