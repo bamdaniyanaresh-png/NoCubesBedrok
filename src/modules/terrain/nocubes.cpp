@@ -315,11 +315,31 @@ float cornerHeight(int cx, int cz) {
 // The game draws a real snow layer through the same face functions as every other block. Here we reshape
 // those real faces: the top corners get a soft bump, and walking presses them down toward the ground.
 // Because it is the real block, breaking the snow removes it, and nothing is drawn where there is none.
-float snowTop(int cx, int cz, float realHeight) {
+float smoothNoise(int cx, int cz) {
+    // Big, soft hills: blend random values on a coarse grid (one value every 3 blocks).
+    const float x = static_cast<float>(cx) / 3.0f;
+    const float z = static_cast<float>(cz) / 3.0f;
+    const float fx = std::floor(x);
+    const float fz = std::floor(z);
+    const int ix = static_cast<int>(fx);
+    const int iz = static_cast<int>(fz);
+    float u = x - fx;
+    float v = z - fz;
+    u = u * u * (3.0f - 2.0f * u);
+    v = v * v * (3.0f - 2.0f * v);
+    const float a = cornerNoise(ix, iz) * (1.0f - u) + cornerNoise(ix + 1, iz) * u;
+    const float b = cornerNoise(ix, iz + 1) * (1.0f - u) + cornerNoise(ix + 1, iz + 1) * u;
+    return a * (1.0f - v) + b * v;
+}
+
+// The height depends only on the corner, never on how many layers the game put in a block, so
+// neighbouring blocks always agree and no cracks can open between them.
+float snowTop(int cx, int cz) {
     const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
-    const float bump = 0.12f * scale * cornerNoise(cx, cz);
+    const float noise = 0.7f * smoothNoise(cx, cz) + 0.3f * cornerNoise(cx, cz);
+    const float height = (0.18f + 0.22f * noise) * scale;
     const float depth = std::clamp(cornerDepth(cx, cz), 0.0f, 1.0f);
-    return std::max(0.015f, (realHeight + bump) * (1.0f - 0.95f * depth));
+    return std::max(0.015f, height * (1.0f - 0.95f * depth));
 }
 
 void reshapeSnowLayer(int face, const bedrocktools::core::terrain::Build& build, bedrocktools::sdk::MeshData& mesh,
@@ -352,7 +372,7 @@ void reshapeSnowLayer(int face, const bedrocktools::core::terrain::Build& build,
             continue;
         const bool top = face == kFaceUp || positions[i].y + static_cast<float>(chunk.y) > cellY + 0.5f * realHeight;
         if (!top) continue;
-        positions[i].y = cellY + snowTop(cx, cz, realHeight) - static_cast<float>(chunk.y);
+        positions[i].y = cellY + snowTop(cx, cz) - static_cast<float>(chunk.y);
     }
 }
 
@@ -400,19 +420,9 @@ void updateTrail(bedrocktools::sdk::ClientInstance* client) {
         for (const Walker& walker : walkers) {
             const int cx = static_cast<int>(std::floor(walker.x));
             const int cz = static_cast<int>(std::floor(walker.z));
-            for (int x = cx - 2; x <= cx + 2; ++x) {
-                for (int z = cz - 2; z <= cz + 2; ++z) {
-                    const float dx = static_cast<float>(x) + 0.5f - walker.x;
-                    const float dz = static_cast<float>(z) + 0.5f - walker.z;
-                    const float depth = std::clamp((1.5f - std::sqrt(dx * dx + dz * dz)) / 0.8f, 0.0f, 1.0f);
-                    if (depth <= 0.0f) continue;
-                    Trample& cell = g_trample[cornerKey(x, 0, z)];
-                    if (depth > cell.depth) {
-                        cell.depth = depth;
-                        cell.y = static_cast<int>(std::floor(walker.y));
-                    }
-                }
-            }
+            Trample& cell = g_trample[cornerKey(cx, 0, cz)];
+            cell.depth = 1.0f;
+            cell.y = static_cast<int>(std::floor(walker.y));
         }
         const float recover = dt * 0.04f * std::clamp(g_trailSpeed.load(std::memory_order_relaxed), 0.05f, 1.0f);
         if (g_trample.size() > 30000) g_trample.clear();
