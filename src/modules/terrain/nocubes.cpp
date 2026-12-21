@@ -196,9 +196,7 @@ nocubes::Cell cellAt(void* region, int x, int y, int z) {
     const Group group = classify(block);
     if (smoothable(group)) return nocubes::Cell::Smooth;
     if (group == kAir) return nocubes::Cell::Air;
-    // Real snow layers are plates the game draws on the flat block grid. Keep the ground under them flat
-    // too, otherwise smoothing pulls the ground away and the plates hang in the air.
-    if (group == kSnowLayer) return nocubes::Cell::Hard;
+    if (group == kSnowLayer) return nocubes::Cell::Air;  // the ground under it is smoothed like any other
     if (group == kPartial) return nocubes::Cell::Hard;
     // Anything else that is a full solid cube stays a cube; everything see-through counts as air.
     return g_isSolidBlocking(region, &pos) ? nocubes::Cell::Hard : nocubes::Cell::Air;
@@ -219,6 +217,26 @@ std::uint64_t cornerKey(int x, int y, int z) {
          | (static_cast<std::uint64_t>(z + bias) & mask);
 }
 
+// One relaxed (smoothed) lattice corner, worked out once per chunk build and shared by every face.
+const Corner& relaxedCornerAt(void* region, std::uint64_t serial, int x, int y, int z) {
+    thread_local std::uint64_t cacheSerial = 0;
+    thread_local std::unordered_map<std::uint64_t, Corner> cache;
+    if (cacheSerial != serial) {
+        cache.clear();
+        cacheSerial = serial;
+    }
+    const auto key = cornerKey(x, y, z);
+    auto found = cache.find(key);
+    if (found == cache.end()) {
+        Corner corner;
+        const float strength = std::clamp(g_strength.load(std::memory_order_relaxed), 0.0f, 1.0f);
+        corner.moved = nocubes::relaxCorner(
+            x, y, z, [&](int bx, int by, int bz) { return cellAt(region, bx, by, bz); }, strength, corner.position);
+        found = cache.emplace(key, corner).first;
+    }
+    return found->second;
+}
+
 void relaxNewVertices(void* blockTessellator, const bedrocktools::core::terrain::Build& build,
                       bedrocktools::sdk::MeshData& mesh, std::size_t first,
                       std::size_t last = std::numeric_limits<std::size_t>::max()) {
@@ -229,15 +247,6 @@ void relaxNewVertices(void* blockTessellator, const bedrocktools::core::terrain:
     if (!region) return;
 
     const BlockPosRaw chunk = build.geometry->position();
-    const float strength = std::clamp(g_strength.load(std::memory_order_relaxed), 0.0f, 1.0f);
-
-    // Corners are shared by many faces, so each is worked out once per chunk build.
-    thread_local std::uint64_t cacheSerial = 0;
-    thread_local std::unordered_map<std::uint64_t, Corner> cache;
-    if (cacheSerial != build.serial) {
-        cache.clear();
-        cacheSerial = build.serial;
-    }
 
     for (std::size_t index = first; index < last; ++index) {
         Vec3Raw& vertex = positions[index];
@@ -252,18 +261,11 @@ void relaxNewVertices(void* blockTessellator, const bedrocktools::core::terrain:
         if (std::abs(worldX - static_cast<float>(x)) > tolerance || std::abs(worldY - static_cast<float>(y)) > tolerance
             || std::abs(worldZ - static_cast<float>(z)) > tolerance) continue;
 
-        const auto key = cornerKey(x, y, z);
-        auto found = cache.find(key);
-        if (found == cache.end()) {
-            Corner corner;
-            corner.moved = nocubes::relaxCorner(
-                x, y, z, [&](int bx, int by, int bz) { return cellAt(region, bx, by, bz); }, strength, corner.position);
-            found = cache.emplace(key, corner).first;
-        }
-        if (!found->second.moved) continue;
-        vertex.x = found->second.position.x - static_cast<float>(chunk.x);
-        vertex.y = found->second.position.y - static_cast<float>(chunk.y);
-        vertex.z = found->second.position.z - static_cast<float>(chunk.z);
+        const Corner& corner = relaxedCornerAt(region, build.serial, x, y, z);
+        if (!corner.moved) continue;
+        vertex.x = corner.position.x - static_cast<float>(chunk.x);
+        vertex.y = corner.position.y - static_cast<float>(chunk.y);
+        vertex.z = corner.position.z - static_cast<float>(chunk.z);
     }
 }
 
@@ -290,10 +292,7 @@ float trampleDepthAt(int x, int z) {
 }
 
 // A corner touches four cells; it takes the deepest, so the path is about a block wide with soft edges.
-float cornerDepth(int cx, int cz) {
-    return std::max({trampleDepthAt(cx - 1, cz - 1), trampleDepthAt(cx, cz - 1), trampleDepthAt(cx - 1, cz),
-                     trampleDepthAt(cx, cz)});
-}
+float cornerDepth(int cx, int cz) { return trampleDepthAt(cx, cz); }
 
 float cornerNoise(int x, int z) {
     std::uint32_t h = static_cast<std::uint32_t>(x) * 374761393u + static_cast<std::uint32_t>(z) * 668265263u;
@@ -317,8 +316,8 @@ float cornerHeight(int cx, int cz) {
 // Because it is the real block, breaking the snow removes it, and nothing is drawn where there is none.
 float smoothNoise(int cx, int cz) {
     // Big, soft hills: blend random values on a coarse grid (one value every 3 blocks).
-    const float x = static_cast<float>(cx) / 3.0f;
-    const float z = static_cast<float>(cz) / 3.0f;
+    const float x = static_cast<float>(cx) / 4.0f;
+    const float z = static_cast<float>(cz) / 4.0f;
     const float fx = std::floor(x);
     const float fz = std::floor(z);
     const int ix = static_cast<int>(fx);
@@ -337,16 +336,17 @@ float smoothNoise(int cx, int cz) {
 float snowTop(int cx, int cz) {
     const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
     const float noise = 0.7f * smoothNoise(cx, cz) + 0.3f * cornerNoise(cx, cz);
-    const float height = (0.18f + 0.22f * noise) * scale;
+    const float height = (0.22f + 0.42f * noise) * scale;
     const float depth = std::clamp(cornerDepth(cx, cz), 0.0f, 1.0f);
     return std::max(0.015f, height * (1.0f - 0.95f * depth));
 }
 
 void reshapeSnowLayer(int face, const bedrocktools::core::terrain::Build& build, bedrocktools::sdk::MeshData& mesh,
-                      std::size_t first) {
+                      std::size_t first, void* region, bool followGround) {
     if (face == 0) return;  // the underside stays as it is
     auto positions = mesh.mutablePositions();
     if (first >= positions.size()) return;
+    auto colors = mesh.colors();
     const BlockPosRaw chunk = build.geometry->position();
     constexpr float tolerance = 1.0e-3f;
 
@@ -359,10 +359,10 @@ void reshapeSnowLayer(int face, const bedrocktools::core::terrain::Build& build,
     const float worldMin = minY + static_cast<float>(chunk.y);
     const float worldMax = maxY + static_cast<float>(chunk.y);
     // Up face: all corners are at the top. Side faces: the lower edge sits on the block floor.
-    auto colors = mesh.colors();
     const float cellY = face == kFaceUp ? std::floor(worldMax - tolerance) : std::round(worldMin);
     const float realHeight = worldMax - cellY;
     if (realHeight <= tolerance || realHeight > 1.0f + tolerance) return;
+    const int floorY = static_cast<int>(cellY);
 
     for (std::size_t i = first; i < positions.size(); ++i) {
         const float worldX = positions[i].x + static_cast<float>(chunk.x);
@@ -372,14 +372,29 @@ void reshapeSnowLayer(int face, const bedrocktools::core::terrain::Build& build,
         if (std::abs(worldX - static_cast<float>(cx)) > tolerance || std::abs(worldZ - static_cast<float>(cz)) > tolerance)
             continue;
         const bool isTop = face == kFaceUp || positions[i].y + static_cast<float>(chunk.y) > cellY + 0.5f * realHeight;
-        if (!isTop) continue;
-        const float top = snowTop(cx, cz);
-        positions[i].y = cellY + top - static_cast<float>(chunk.y);
+
+        // Start from the ground corner under this vertex: where smoothing has moved it, the snow follows.
+        float baseX = static_cast<float>(cx);
+        float baseY = cellY;
+        float baseZ = static_cast<float>(cz);
+        if (followGround && region) {
+            const Corner& corner = relaxedCornerAt(region, build.serial, cx, floorY, cz);
+            if (corner.moved) {
+                baseX = corner.position.x;
+                baseY = corner.position.y;
+                baseZ = corner.position.z;
+            }
+        }
+        const float top = isTop ? snowTop(cx, cz) : 0.0f;
+        positions[i].x = baseX - static_cast<float>(chunk.x);
+        positions[i].y = baseY + top - static_cast<float>(chunk.y);
+        positions[i].z = baseZ - static_cast<float>(chunk.z);
+
         // Seen from above a pit and a hill are lit the same, so darken the low corners a little: pressed
-        // snow now shows up as a shaded dent, and the soft hills get a gentle light-and-shade too.
-        if (i < colors.size()) {
+        // snow shows up as a shaded dent, and the soft hills get a gentle light-and-shade too.
+        if (isTop && i < colors.size()) {
             const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
-            const float level = std::clamp(top / (0.34f * scale), 0.0f, 1.0f);
+            const float level = std::clamp(top / (0.6f * scale), 0.0f, 1.0f);
             const float shade = 0.62f + 0.38f * level;
             const std::uint32_t c = colors[i];
             auto channel = [&](std::uint32_t shift) {
@@ -434,9 +449,20 @@ void updateTrail(bedrocktools::sdk::ClientInstance* client) {
         for (const Walker& walker : walkers) {
             const int cx = static_cast<int>(std::floor(walker.x));
             const int cz = static_cast<int>(std::floor(walker.z));
-            Trample& cell = g_trample[cornerKey(cx, 0, cz)];
-            cell.depth = 1.0f;
-            cell.y = static_cast<int>(std::floor(walker.y));
+            for (int x = cx - 1; x <= cx + 2; ++x) {
+                for (int z = cz - 1; z <= cz + 2; ++z) {
+                    const float dx = static_cast<float>(x) - walker.x;
+                    const float dz = static_cast<float>(z) - walker.z;
+                    const float t = std::clamp((1.25f - std::sqrt(dx * dx + dz * dz)) / 0.7f, 0.0f, 1.0f);
+                    const float depth = t * t * (3.0f - 2.0f * t);  // a round, soft-edged bowl
+                    if (depth <= 0.0f) continue;
+                    Trample& cell = g_trample[cornerKey(x, 0, z)];
+                    if (depth > cell.depth) {
+                        cell.depth = depth;
+                        cell.y = static_cast<int>(std::floor(walker.y));
+                    }
+                }
+            }
         }
         const float recover = dt * 0.04f * std::clamp(g_trailSpeed.load(std::memory_order_relaxed), 0.05f, 1.0f);
         if (g_trample.size() > 30000) g_trample.clear();
@@ -489,7 +515,8 @@ void renderFace(int face, FaceFn original, void* tessellator, void* meshTessella
         auto& snowMesh = static_cast<bedrocktools::sdk::Tessellator*>(meshTessellator)->meshData();
         const std::size_t snowFirst = snowMesh.positions().size();
         original(tessellator, meshTessellator, block, position, texture);
-        reshapeSnowLayer(face, *build, snowMesh, snowFirst);
+        void* region = field<void*>(tessellator, bedrocktools::sdk::offsets::BlockTessellator::mRegion);
+        reshapeSnowLayer(face, *build, snowMesh, snowFirst, region, g_smooth.load(std::memory_order_relaxed));
         return;
     }
     const bool smooth = g_smooth.load(std::memory_order_relaxed) && smoothable(group);
