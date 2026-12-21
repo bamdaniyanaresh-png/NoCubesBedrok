@@ -343,11 +343,16 @@ float trampleAt(const std::vector<Stamp>& stamps, float x, float z) {
 
 // The snow height at any point. It depends only on the point, never on which block asks, so
 // neighbouring blocks always agree and no cracks can open between them.
-float snowHeightAt(const std::vector<Stamp>& stamps, float x, float z) {
+float snowHeightAt(const std::vector<Stamp>& stamps, float x, float z, float* depthOut = nullptr,
+                   float* hillOut = nullptr) {
     const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
-    const float noise = 0.7f * valueNoise(x * 0.25f, z * 0.25f) + 0.3f * valueNoise(x * 0.9f + 11.0f, z * 0.9f + 5.0f);
+    const float hill = valueNoise(x * 0.25f, z * 0.25f);
+    const float noise = 0.85f * hill + 0.15f * valueNoise(x * 0.9f + 11.0f, z * 0.9f + 5.0f);
     const float height = (0.22f + 0.42f * noise) * scale;
-    return std::max(0.015f, height * (1.0f - 0.95f * trampleAt(stamps, x, z)));
+    const float depth = trampleAt(stamps, x, z);
+    if (depthOut) *depthOut = depth;
+    if (hillOut) *hillOut = hill;
+    return std::max(0.015f, height * (1.0f - 0.95f * depth));
 }
 
 // The game draws a real snow layer through the same face functions as every other block. Here we take
@@ -445,6 +450,21 @@ void emitSnowFace(int face, FaceFn original, void* tessellator, void* meshTessel
         return p;
     };
     const Vec3Raw g00 = ground(0, 0), g10 = ground(1, 0), g01 = ground(0, 1), g11 = ground(1, 1);
+    // The same corners one block higher. A snow surface at height h sits on the line between the two, so
+    // where the ground beside it leans (a smoothed wall), the snow leans with it and touches it.
+    auto lean = [&](int ix, int iz, const Vec3Raw& low) {
+        const int lx = x0 + (spanX ? ix : 0);
+        const int lz = z0 + (spanZ ? iz : 0);
+        Vec3Raw p{0.0f, 0.0f, 0.0f};
+        if (followGround && region) {
+            const Corner& corner = relaxedCornerAt(region, build.serial, lx, floorY + 1, lz);
+            if (corner.moved) p = {corner.position.x - static_cast<float>(lx), 0.0f, corner.position.z - static_cast<float>(lz)};
+        }
+        p.x -= low.x - static_cast<float>(lx);
+        p.z -= low.z - static_cast<float>(lz);
+        return p;  // sideways shift per block of height
+    };
+    const Vec3Raw l00 = lean(0, 0, g00), l10 = lean(1, 0, g10), l01 = lean(0, 1, g01), l11 = lean(1, 1, g11);
     const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
 
     auto positions = mesh.mutablePositions();
@@ -475,8 +495,15 @@ void emitSnowFace(int face, FaceFn original, void* tessellator, void* meshTessel
                 float pz = w00 * g00.z + w10 * g10.z + w01 * g01.z + w11 * g11.z;
 
                 const bool isTop = up || kb[k] == 1;
-                const float top = snowHeightAt(stamps, gx, gz);
-                if (isTop) py += top;
+                float depth = 0.0f, hill = 0.0f;
+                const float top = snowHeightAt(stamps, gx, gz, &depth, &hill);
+                if (isTop) {
+                    const float lx = w00 * l00.x + w10 * l10.x + w01 * l01.x + w11 * l11.x;
+                    const float lz = w00 * l00.z + w10 * l10.z + w01 * l01.z + w11 * l11.z;
+                    px += lx * std::min(top, 1.0f);
+                    pz += lz * std::min(top, 1.0f);
+                    py += top;
+                }
                 else py -= 0.07f;  // the foot of a wall sinks a little into the ground so no slit can show
 
                 positions[base + k] = {px - cx0, py - cy0, pz - cz0};
@@ -494,8 +521,9 @@ void emitSnowFace(int face, FaceFn original, void* tessellator, void* meshTessel
                 if (isTop) {
                     // Seen from above a pit and a hill are lit the same, so darken the low points a little:
                     // pressed snow shows up as a shaded dent, and the hills get a gentle light and shade.
-                    const float level = std::clamp(top / (0.6f * scale), 0.0f, 1.0f);
-                    const float shade = 0.62f + 0.38f * level;
+                    // Only dents and big hills change the colour, smoothly, so no little squares show.
+                    (void)scale;
+                    const float shade = 1.0f - 0.34f * depth - 0.07f * (1.0f - hill);
                     auto channel = [&](std::uint32_t shift) {
                         return static_cast<std::uint32_t>(std::min(255.0f, static_cast<float>((colour >> shift) & 0xFFu) * shade));
                     };
@@ -520,10 +548,27 @@ void updateTrail(bedrocktools::sdk::ClientInstance* client) {
     const float dt = std::clamp(std::chrono::duration<float>(now - last).count(), 0.0f, 0.25f);
     last = now;
 
+    // Only creatures standing on something leave a footprint: one in the air, or in a jump, does not.
+    struct Motion { float y = 0.0f; float groundY = -1.0e9f; float stable = 0.0f; bool seen = false; };
+    static std::unordered_map<const void*, Motion> motion;
+    for (auto& entry : motion) entry.second.seen = false;
+    auto grounded = [&](const void* who, float y) {
+        Motion& m = motion[who];
+        const bool fresh = !m.seen && m.groundY < -1.0e8f;
+        const float speed = dt > 0.0f ? std::abs(y - m.y) / dt : 0.0f;
+        m.y = y;
+        m.seen = true;
+        if (fresh) { m.groundY = y; m.stable = 0.0f; return true; }
+        m.stable = speed < 0.25f ? m.stable + dt : 0.0f;
+        if (speed < 0.25f && (y <= m.groundY + 0.01f || m.stable > 0.5f)) { m.groundY = y; return true; }
+        if (y < m.groundY - 0.01f && speed < 0.25f) { m.groundY = y; return true; }
+        return false;
+    };
+
     struct Walker { float x, y, z; };
     std::vector<Walker> walkers;
     const auto playerPos = player->position();
-    walkers.push_back({playerPos.x, playerPos.y, playerPos.z});
+    if (grounded(player, playerPos.y)) walkers.push_back({playerPos.x, playerPos.y, playerPos.z});
     if (g_actorList) {
         if (const auto* level = player->level()) {
             const auto actors = g_actorList(level);
@@ -539,10 +584,11 @@ void updateTrail(bedrocktools::sdk::ClientInstance* client) {
                 const float dx = pos.x - playerPos.x;
                 const float dz = pos.z - playerPos.z;
                 if (dx * dx + dz * dz > 48.0f * 48.0f) continue;
-                walkers.push_back({pos.x, pos.y, pos.z});
+                if (grounded(raw, pos.y)) walkers.push_back({pos.x, pos.y, pos.z});
             }
         }
     }
+    for (auto it = motion.begin(); it != motion.end();) it = it->second.seen ? std::next(it) : motion.erase(it);
 
     struct Dirty { int x, y, z; };
     static std::vector<Dirty> pending;
