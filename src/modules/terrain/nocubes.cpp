@@ -276,23 +276,35 @@ void relaxNewVertices(void* blockTessellator, const bedrocktools::core::terrain:
 
 constexpr int kFaceUp = 1;
 
-struct Trample {
-    float depth = 0.0f;
+// A footprint is a stamp at a real position (not snapped to the block grid). Its dent is a round bowl,
+// worked out per point on the snow, so the shape is round whatever the block grid looks like.
+struct Stamp {
+    float x = 0.0f;
+    float z = 0.0f;
     int y = 0;
+    float amount = 0.0f;
     int bucket = 0;
 };
 
+constexpr float kBowlRadius = 1.1f;
+constexpr int kSub = 4;  // every snow face is cut into kSub x kSub pieces so bumps and dents can be round
+
 std::mutex g_trampleMutex;
-std::unordered_map<std::uint64_t, Trample> g_trample;
+std::vector<Stamp> g_stamps;
 
-float trampleDepthAt(int x, int z) {
-    std::scoped_lock lock(g_trampleMutex);
-    const auto found = g_trample.find(cornerKey(x, 0, z));
-    return found == g_trample.end() ? 0.0f : found->second.depth;
+// A copy of the stamps for the chunk build in progress, so a build never takes the lock per vertex.
+const std::vector<Stamp>& stampSnapshot(std::uint64_t serial) {
+    thread_local std::uint64_t snapshotSerial = 0;
+    thread_local bool valid = false;
+    thread_local std::vector<Stamp> snapshot;
+    if (!valid || snapshotSerial != serial) {
+        std::scoped_lock lock(g_trampleMutex);
+        snapshot = g_stamps;
+        snapshotSerial = serial;
+        valid = true;
+    }
+    return snapshot;
 }
-
-// A corner touches four cells; it takes the deepest, so the path is about a block wide with soft edges.
-float cornerDepth(int cx, int cz) { return trampleDepthAt(cx, cz); }
 
 float cornerNoise(int x, int z) {
     std::uint32_t h = static_cast<std::uint32_t>(x) * 374761393u + static_cast<std::uint32_t>(z) * 668265263u;
@@ -301,23 +313,8 @@ float cornerNoise(int x, int z) {
     return static_cast<float>(h & 0xFFFFu) / 65535.0f;
 }
 
-float cornerHeight(int cx, int cz) {
-    // The game's own snow_layer block (about 0.125 high) is still drawn underneath and cannot be hidden from
-    // here, so our snow sits just above it. Only the part above that is pressed down by footsteps.
-    constexpr float kRealLayer = 0.135f;
-    const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
-    const float extra = 0.2f * scale * (0.6f + 0.8f * cornerNoise(cx, cz));
-    const float depth = std::clamp(cornerDepth(cx, cz), 0.0f, 1.0f);
-    return kRealLayer + extra * (1.0f - depth);
-}
-
-// The game draws a real snow layer through the same face functions as every other block. Here we reshape
-// those real faces: the top corners get a soft bump, and walking presses them down toward the ground.
-// Because it is the real block, breaking the snow removes it, and nothing is drawn where there is none.
-float smoothNoise(int cx, int cz) {
-    // Big, soft hills: blend random values on a coarse grid (one value every 3 blocks).
-    const float x = static_cast<float>(cx) / 4.0f;
-    const float z = static_cast<float>(cz) / 4.0f;
+// Soft value noise: random values on a grid, blended with a smooth curve.
+float valueNoise(float x, float z) {
     const float fx = std::floor(x);
     const float fz = std::floor(z);
     const int ix = static_cast<int>(fx);
@@ -331,81 +328,186 @@ float smoothNoise(int cx, int cz) {
     return a * (1.0f - v) + b * v;
 }
 
-// The height depends only on the corner, never on how many layers the game put in a block, so
-// neighbouring blocks always agree and no cracks can open between them.
-float snowTop(int cx, int cz) {
-    const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
-    const float noise = 0.7f * smoothNoise(cx, cz) + 0.3f * cornerNoise(cx, cz);
-    const float height = (0.22f + 0.42f * noise) * scale;
-    const float depth = std::clamp(cornerDepth(cx, cz), 0.0f, 1.0f);
-    return std::max(0.015f, height * (1.0f - 0.95f * depth));
+float trampleAt(const std::vector<Stamp>& stamps, float x, float z) {
+    float depth = 0.0f;
+    for (const Stamp& s : stamps) {
+        const float dx = x - s.x;
+        const float dz = z - s.z;
+        if (std::abs(dx) >= kBowlRadius || std::abs(dz) >= kBowlRadius) continue;
+        const float d = std::sqrt(dx * dx + dz * dz);
+        const float t = std::clamp((kBowlRadius - d) / (kBowlRadius * 0.6f), 0.0f, 1.0f);
+        depth = std::max(depth, s.amount * t * t * (3.0f - 2.0f * t));
+    }
+    return std::clamp(depth, 0.0f, 1.0f);
 }
 
-void reshapeSnowLayer(int face, const bedrocktools::core::terrain::Build& build, bedrocktools::sdk::MeshData& mesh,
-                      std::size_t first, void* region, bool followGround) {
+// The snow height at any point. It depends only on the point, never on which block asks, so
+// neighbouring blocks always agree and no cracks can open between them.
+float snowHeightAt(const std::vector<Stamp>& stamps, float x, float z) {
+    const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
+    const float noise = 0.7f * valueNoise(x * 0.25f, z * 0.25f) + 0.3f * valueNoise(x * 0.9f + 11.0f, z * 0.9f + 5.0f);
+    const float height = (0.22f + 0.42f * noise) * scale;
+    return std::max(0.015f, height * (1.0f - 0.95f * trampleAt(stamps, x, z)));
+}
+
+// The game draws a real snow layer through the same face functions as every other block. Here we take
+// that one flat face, ask the game for kSub x kSub copies of it, and bend every copy: the ground corners
+// are blended across the face, soft hills are added, and footprints press round dents in.
+// Because it is the real block, breaking the snow removes it, and nothing is drawn where there is none.
+void emitSnowFace(int face, FaceFn original, void* tessellator, void* meshTessellator, const void* block,
+                  const Vec3Raw* position, const void* texture, const bedrocktools::core::terrain::Build& build,
+                  bool followGround) {
+    auto& mesh = static_cast<bedrocktools::sdk::Tessellator*>(meshTessellator)->meshData();
+    const std::size_t first = mesh.positions().size();
+    original(tessellator, meshTessellator, block, position, texture);
     if (face == 0) return;  // the underside stays as it is
-    auto positions = mesh.mutablePositions();
-    if (first >= positions.size()) return;
-    auto colors = mesh.colors();
+    if (mesh.positions().size() != first + 4) return;
+
     const BlockPosRaw chunk = build.geometry->position();
+    const float cx0 = static_cast<float>(chunk.x);
+    const float cy0 = static_cast<float>(chunk.y);
+    const float cz0 = static_cast<float>(chunk.z);
     constexpr float tolerance = 1.0e-3f;
 
-    float minY = std::numeric_limits<float>::max();
-    float maxY = std::numeric_limits<float>::lowest();
-    for (std::size_t i = first; i < positions.size(); ++i) {
-        minY = std::min(minY, positions[i].y);
-        maxY = std::max(maxY, positions[i].y);
+    Vec3Raw quad[4];
+    std::uint32_t quadColor[4] = {};
+    bedrocktools::sdk::Vec2 quadUv[4] = {};
+    {
+        auto positions = mesh.positions();
+        auto colors = mesh.colors();
+        auto uvs = mesh.textureUVs();
+        if (colors.size() < first + 4 || uvs.size() < first + 4) return;
+        for (int k = 0; k < 4; ++k) {
+            quad[k] = positions[first + k];
+            quadColor[k] = colors[first + k];
+            quadUv[k] = uvs[first + k];
+        }
     }
-    const float worldMin = minY + static_cast<float>(chunk.y);
-    const float worldMax = maxY + static_cast<float>(chunk.y);
-    // Up face: all corners are at the top. Side faces: the lower edge sits on the block floor.
-    const float cellY = face == kFaceUp ? std::floor(worldMax - tolerance) : std::round(worldMin);
-    const float realHeight = worldMax - cellY;
+
+    float minX = quad[0].x, maxX = quad[0].x, minY = quad[0].y, maxY = quad[0].y, minZ = quad[0].z, maxZ = quad[0].z;
+    for (int k = 1; k < 4; ++k) {
+        minX = std::min(minX, quad[k].x); maxX = std::max(maxX, quad[k].x);
+        minY = std::min(minY, quad[k].y); maxY = std::max(maxY, quad[k].y);
+        minZ = std::min(minZ, quad[k].z); maxZ = std::max(maxZ, quad[k].z);
+    }
+    const bool up = face == kFaceUp;
+    const bool spanX = maxX - minX > 0.5f;
+    const bool spanZ = maxZ - minZ > 0.5f;
+    if (up ? !(spanX && spanZ) : (spanX == spanZ)) return;
+
+    const float worldMinY = minY + cy0;
+    const float worldMaxY = maxY + cy0;
+    const float cellY = up ? std::floor(worldMaxY - tolerance) : std::floor(worldMinY + tolerance);
+    const float realHeight = worldMaxY - cellY;
     if (realHeight <= tolerance || realHeight > 1.0f + tolerance) return;
     const int floorY = static_cast<int>(cellY);
 
-    for (std::size_t i = first; i < positions.size(); ++i) {
-        const float worldX = positions[i].x + static_cast<float>(chunk.x);
-        const float worldZ = positions[i].z + static_cast<float>(chunk.z);
-        const int cx = static_cast<int>(std::lround(worldX));
-        const int cz = static_cast<int>(std::lround(worldZ));
-        if (std::abs(worldX - static_cast<float>(cx)) > tolerance || std::abs(worldZ - static_cast<float>(cz)) > tolerance)
-            continue;
-        const bool isTop = face == kFaceUp || positions[i].y + static_cast<float>(chunk.y) > cellY + 0.5f * realHeight;
+    const float fx = minX + cx0;
+    const float fz = minZ + cz0;
+    const int x0 = static_cast<int>(std::lround(fx));
+    const int z0 = static_cast<int>(std::lround(fz));
+    if (std::abs(fx - static_cast<float>(x0)) > tolerance || std::abs(fz - static_cast<float>(z0)) > tolerance) return;
 
-        // Start from the ground corner under this vertex: where smoothing has moved it, the snow follows.
-        float baseX = static_cast<float>(cx);
-        float baseY = cellY;
-        float baseZ = static_cast<float>(cz);
-        if (followGround && region) {
-            const Corner& corner = relaxedCornerAt(region, build.serial, cx, floorY, cz);
-            if (corner.moved) {
-                baseX = corner.position.x;
-                baseY = corner.position.y;
-                baseZ = corner.position.z;
-            }
+    // Which of the four original corners is each vertex: a along the face, b across it (or up the wall).
+    int ka[4], kb[4];
+    int slot[2][2] = {{-1, -1}, {-1, -1}};
+    const float midX = 0.5f * (minX + maxX), midY = 0.5f * (minY + maxY), midZ = 0.5f * (minZ + maxZ);
+    for (int k = 0; k < 4; ++k) {
+        if (up) {
+            ka[k] = quad[k].x > midX ? 1 : 0;
+            kb[k] = quad[k].z > midZ ? 1 : 0;
+        } else {
+            ka[k] = (spanX ? quad[k].x > midX : quad[k].z > midZ) ? 1 : 0;
+            kb[k] = quad[k].y > midY ? 1 : 0;
         }
-        const float top = isTop ? snowTop(cx, cz) : 0.0f;
-        positions[i].x = baseX - static_cast<float>(chunk.x);
-        positions[i].y = baseY + top - static_cast<float>(chunk.y);
-        positions[i].z = baseZ - static_cast<float>(chunk.z);
+        if (slot[ka[k]][kb[k]] != -1) return;
+        slot[ka[k]][kb[k]] = k;
+    }
 
-        // Seen from above a pit and a hill are lit the same, so darken the low corners a little: pressed
-        // snow shows up as a shaded dent, and the soft hills get a gentle light-and-shade too.
-        if (isTop && i < colors.size()) {
-            const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
-            const float level = std::clamp(top / (0.6f * scale), 0.0f, 1.0f);
-            const float shade = 0.62f + 0.38f * level;
-            const std::uint32_t c = colors[i];
-            auto channel = [&](std::uint32_t shift) {
-                return static_cast<std::uint32_t>(std::min(255.0f, static_cast<float>((c >> shift) & 0xFFu) * shade));
-            };
-            colors[i] = (c & 0xFF000000u) | (channel(16) << 16) | (channel(8) << 8) | channel(0);
+    const int na = kSub;
+    const int nb = up ? kSub : 1;
+    const int pieces = na * nb;
+    for (int i = 1; i < pieces; ++i) original(tessellator, meshTessellator, block, position, texture);
+    if (mesh.positions().size() != first + 4 * static_cast<std::size_t>(pieces)) return;
+
+    void* region = field<void*>(tessellator, bedrocktools::sdk::offsets::BlockTessellator::mRegion);
+    const auto& stamps = stampSnapshot(build.serial);
+
+    // The ground corner under a lattice point of this face: smoothed if the ground is smoothed.
+    auto ground = [&](int ix, int iz) {
+        const int lx = x0 + (spanX ? ix : 0);
+        const int lz = z0 + (spanZ ? iz : 0);
+        Vec3Raw p{static_cast<float>(lx), cellY, static_cast<float>(lz)};
+        if (followGround && region) {
+            const Corner& corner = relaxedCornerAt(region, build.serial, lx, floorY, lz);
+            if (corner.moved) p = {corner.position.x, corner.position.y, corner.position.z};
+        }
+        return p;
+    };
+    const Vec3Raw g00 = ground(0, 0), g10 = ground(1, 0), g01 = ground(0, 1), g11 = ground(1, 1);
+    const float scale = std::clamp(g_snowScale.load(std::memory_order_relaxed), 0.1f, 5.0f);
+
+    auto positions = mesh.mutablePositions();
+    auto colors = mesh.colors();
+    auto uvs = mesh.textureUVs();
+    for (int ib = 0; ib < nb; ++ib) {
+        for (int ia = 0; ia < na; ++ia) {
+            const std::size_t base = first + 4 * static_cast<std::size_t>(ib * na + ia);
+            for (int k = 0; k < 4; ++k) {
+                const float fa = (static_cast<float>(ia) + static_cast<float>(ka[k])) / static_cast<float>(na);
+                const float fb = (static_cast<float>(ib) + static_cast<float>(kb[k])) / static_cast<float>(nb);
+
+                // Where this point lies in block-grid units, and the two ground corners it is blended from.
+                float u, v;  // blend across x and z
+                float gx, gz;
+                if (up) {
+                    u = fa; v = fb;
+                } else if (spanX) {
+                    u = fa; v = 0.0f;
+                } else {
+                    u = 0.0f; v = fa;
+                }
+                gx = static_cast<float>(x0) + (spanX ? u : 0.0f);
+                gz = static_cast<float>(z0) + (spanZ ? v : 0.0f);
+                const float w00 = (1.0f - u) * (1.0f - v), w10 = u * (1.0f - v), w01 = (1.0f - u) * v, w11 = u * v;
+                float px = w00 * g00.x + w10 * g10.x + w01 * g01.x + w11 * g11.x;
+                float py = w00 * g00.y + w10 * g10.y + w01 * g01.y + w11 * g11.y;
+                float pz = w00 * g00.z + w10 * g10.z + w01 * g01.z + w11 * g11.z;
+
+                const bool isTop = up || kb[k] == 1;
+                const float top = snowHeightAt(stamps, gx, gz);
+                if (isTop) py += top;
+                else py -= 0.07f;  // the foot of a wall sinks a little into the ground so no slit can show
+
+                positions[base + k] = {px - cx0, py - cy0, pz - cz0};
+
+                // Colour and texture are blended from the original corners.
+                const float tu = fa, tv = fb;
+                const auto& a = quadUv[slot[0][0]];
+                const auto& b = quadUv[slot[1][0]];
+                const auto& c = quadUv[slot[0][1]];
+                const auto& d = quadUv[slot[1][1]];
+                uvs[base + k] = {(1 - tu) * (1 - tv) * a.x + tu * (1 - tv) * b.x + (1 - tu) * tv * c.x + tu * tv * d.x,
+                                 (1 - tu) * (1 - tv) * a.y + tu * (1 - tv) * b.y + (1 - tu) * tv * c.y + tu * tv * d.y};
+                const std::uint32_t colour = quadColor[slot[fa > 0.5f ? 1 : 0][fb > 0.5f ? 1 : 0]];
+                std::uint32_t result = colour;
+                if (isTop) {
+                    // Seen from above a pit and a hill are lit the same, so darken the low points a little:
+                    // pressed snow shows up as a shaded dent, and the hills get a gentle light and shade.
+                    const float level = std::clamp(top / (0.6f * scale), 0.0f, 1.0f);
+                    const float shade = 0.62f + 0.38f * level;
+                    auto channel = [&](std::uint32_t shift) {
+                        return static_cast<std::uint32_t>(std::min(255.0f, static_cast<float>((colour >> shift) & 0xFFu) * shade));
+                    };
+                    result = (colour & 0xFF000000u) | (channel(16) << 16) | (channel(8) << 8) | channel(0);
+                }
+                colors[base + k] = result;
+            }
         }
     }
 }
 
-// Called every frame: stamps footprints where creatures stand, lets old ones fill back in, and asks the
+// Called every frame: leaves footprints where creatures stand, lets old ones fill back in, and asks the
 // renderer to rebuild only the few chunk pieces that changed.
 void updateTrail(bedrocktools::sdk::ClientInstance* client) {
     if (!g_enabled.load(std::memory_order_relaxed) || !g_snow.load(std::memory_order_relaxed)
@@ -443,55 +545,50 @@ void updateTrail(bedrocktools::sdk::ClientInstance* client) {
     }
 
     struct Dirty { int x, y, z; };
-    std::vector<Dirty> dirty;
+    static std::vector<Dirty> pending;
     {
         std::scoped_lock lock(g_trampleMutex);
         for (const Walker& walker : walkers) {
-            const int cx = static_cast<int>(std::floor(walker.x));
-            const int cz = static_cast<int>(std::floor(walker.z));
-            for (int x = cx - 1; x <= cx + 2; ++x) {
-                for (int z = cz - 1; z <= cz + 2; ++z) {
-                    const float dx = static_cast<float>(x) - walker.x;
-                    const float dz = static_cast<float>(z) - walker.z;
-                    const float t = std::clamp((1.25f - std::sqrt(dx * dx + dz * dz)) / 0.7f, 0.0f, 1.0f);
-                    const float depth = t * t * (3.0f - 2.0f * t);  // a round, soft-edged bowl
-                    if (depth <= 0.0f) continue;
-                    Trample& cell = g_trample[cornerKey(x, 0, z)];
-                    if (depth > cell.depth) {
-                        cell.depth = depth;
-                        cell.y = static_cast<int>(std::floor(walker.y));
-                    }
+            bool found = false;
+            for (Stamp& s : g_stamps) {
+                const float dx = s.x - walker.x;
+                const float dz = s.z - walker.z;
+                if (dx * dx + dz * dz < 0.3f * 0.3f && std::abs(s.y - static_cast<int>(std::floor(walker.y))) < 3) {
+                    s.amount = 1.0f;
+                    found = true;
+                    break;
                 }
+            }
+            if (!found) {
+                if (g_stamps.size() >= 700) g_stamps.erase(g_stamps.begin(), g_stamps.begin() + 100);
+                g_stamps.push_back({walker.x, walker.z, static_cast<int>(std::floor(walker.y)), 1.0f, 0});
             }
         }
         const float recover = dt * 0.04f * std::clamp(g_trailSpeed.load(std::memory_order_relaxed), 0.05f, 1.0f);
-        if (g_trample.size() > 30000) g_trample.clear();
-        for (auto it = g_trample.begin(); it != g_trample.end();) {
-            Trample& cell = it->second;
-            cell.depth -= recover;
-            const int bucket = cell.depth <= 0.0f ? 0 : 1 + static_cast<int>(cell.depth * 6.0f);
-            if (bucket != cell.bucket) {
-                cell.bucket = bucket;
-                constexpr std::uint64_t bias = 1u << 20;
-                constexpr std::uint64_t mask = (1u << 21) - 1;
-                const int x = static_cast<int>(((it->first >> 42) & mask) - bias);
-                const int z = static_cast<int>((it->first & mask) - bias);
-                dirty.push_back({x, cell.y, z});
+        for (auto it = g_stamps.begin(); it != g_stamps.end();) {
+            it->amount -= recover;
+            const int bucket = it->amount <= 0.0f ? 0 : 1 + static_cast<int>(it->amount * 6.0f);
+            if (bucket != it->bucket) {
+                it->bucket = bucket;
+                pending.push_back({static_cast<int>(std::floor(it->x)), it->y, static_cast<int>(std::floor(it->z))});
             }
-            if (cell.depth <= 0.0f) it = g_trample.erase(it);
+            if (it->amount <= 0.0f) it = g_stamps.erase(it);
             else ++it;
         }
     }
-    if (dirty.empty()) return;
+    if (pending.empty()) return;
+    if (pending.size() > 3000) pending.erase(pending.begin(), pending.end() - 1000);
     static std::atomic<int> trailLogs{0};
-    if (trailLogs.fetch_add(1) < 5) dbg("trail: " + std::to_string(dirty.size()) + " cells changed, player at " + std::to_string(playerPos.x) + "," + std::to_string(playerPos.y) + "," + std::to_string(playerPos.z));
-    if (dirty.size() > 48) dirty.resize(48);  // the rest follows on the next frames
+    if (trailLogs.fetch_add(1) < 5) dbg("trail: " + std::to_string(pending.size()) + " cells changed, player at " + std::to_string(playerPos.x) + "," + std::to_string(playerPos.y) + "," + std::to_string(playerPos.z));
 
     auto* renderer = client->levelRenderer();
     if (!renderer) return;
-    for (const Dirty& d : dirty) {
-        const BlockPosRaw lo = {d.x - 1, d.y - 5, d.z - 1};
-        const BlockPosRaw hi = {d.x + 1, d.y + 4, d.z + 1};
+    int budget = 24;  // chunk pieces rebuilt per frame; the rest waits for the next frames
+    while (budget-- > 0 && !pending.empty()) {
+        const Dirty d = pending.back();
+        pending.pop_back();
+        const BlockPosRaw lo = {d.x - 2, d.y - 5, d.z - 2};
+        const BlockPosRaw hi = {d.x + 2, d.y + 4, d.z + 2};
         renderer->forEachChunkCoordinator([&](auto& coordinator) { g_setDirty(&coordinator, &lo, &hi, true, false, false); });
     }
 }
@@ -512,11 +609,8 @@ void renderFace(int face, FaceFn original, void* tessellator, void* meshTessella
         if (faceLogs.fetch_add(1) < 6) dbg("snow_layer drawn through face function " + std::to_string(face));
     }
     if (group == kSnowLayer && g_snow.load(std::memory_order_relaxed)) {
-        auto& snowMesh = static_cast<bedrocktools::sdk::Tessellator*>(meshTessellator)->meshData();
-        const std::size_t snowFirst = snowMesh.positions().size();
-        original(tessellator, meshTessellator, block, position, texture);
-        void* region = field<void*>(tessellator, bedrocktools::sdk::offsets::BlockTessellator::mRegion);
-        reshapeSnowLayer(face, *build, snowMesh, snowFirst, region, g_smooth.load(std::memory_order_relaxed));
+        emitSnowFace(face, original, tessellator, meshTessellator, block, position, texture, *build,
+                     g_smooth.load(std::memory_order_relaxed));
         return;
     }
     const bool smooth = g_smooth.load(std::memory_order_relaxed) && smoothable(group);
